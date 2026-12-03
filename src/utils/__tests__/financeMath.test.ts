@@ -10,6 +10,7 @@ import {
   getIncomePaychecksPerYear,
 } from '../financeMath';
 import { calculateBonusNetAmount, calculatePaycheckBreakdown } from '../taxEngine';
+import { ALL_STATE_CODES_SORTED, STATE_TAX_TABLES } from '../taxTables';
 import { migrateFinanceState } from '../storage';
 import { AssetAccount, FinanceState, IncomeSource, PayrollDeduction } from '../../types/finance';
 
@@ -66,7 +67,7 @@ test('Pay frequencies compute accurate paychecks/year and paycheck gross', () =>
   assert.equal(getIncomePaycheckGross(semiMonthly), 2000);
 });
 
-test('Tax engine handles no-tax (TX, WA + PFML/Cares), flat (PA + 401k + Philly), graduated (CA/NY/NJ), and unsupported (AL)', () => {
+test('Tax engine handles no-tax (TX, WA + PFML/Cares), flat (PA + 401k + Philly), graduated (CA/NY/NJ), and unknown state fallback (ZZ)', () => {
   // 1. Texas (no state PIT)
   const tx = calculatePaycheckBreakdown({
     grossPaycheck: 4000,
@@ -199,20 +200,176 @@ test('Tax engine handles no-tax (TX, WA + PFML/Cares), flat (PA + 401k + Philly)
   // Max annual NJ TDI/FLI = 43300 * 0.0042 = 181.86 -> /26 = 6.99
   assert.equal(nj.taxes.statePayroll, Math.round(((43300 * 0.0042) / 26) * 100) / 100);
 
-  // 7. Unsupported state (AL) must NOT invent a rate and MUST flag unsupported
-  const al = calculatePaycheckBreakdown({
+  // 7. Unrecognized state code (ZZ) must NOT invent a rate and MUST flag unsupported
+  const zz = calculatePaycheckBreakdown({
     grossPaycheck: 4000,
     paychecksPerYear: 26,
     taxConfig: {
       enabled: true,
       taxYear: 2026,
-      stateCode: 'AL',
+      stateCode: 'ZZ',
       filingStatus: 'single',
     },
   });
-  assert.equal(al.stateSupportStatus, 'unsupported');
-  assert.equal(al.taxes.state, 0);
-  assert.ok(al.unsupportedReasons.length > 0);
+  assert.equal(zz.stateSupportStatus, 'unsupported');
+  assert.equal(zz.taxes.state, 0);
+  assert.ok(zz.unsupportedReasons.length > 0);
+});
+
+test('All 50 states + DC are fully supported across 2025 and 2026 with statutory rules (zero unsupported states)', () => {
+  assert.equal(ALL_STATE_CODES_SORTED.length, 51);
+  for (const year of [2025, 2026] as const) {
+    for (const st of ALL_STATE_CODES_SORTED) {
+      const rule = STATE_TAX_TABLES[year][st.code];
+      assert.ok(rule, `Missing rule for ${st.code} in ${year}`);
+      assert.notEqual(rule.supportStatus, 'unsupported', `${st.code} should not be unsupported in ${year}`);
+
+      const res = calculatePaycheckBreakdown({
+        grossPaycheck: 4000,
+        paychecksPerYear: 26, // $104k/yr
+        taxConfig: {
+          enabled: true,
+          taxYear: year,
+          stateCode: st.code,
+          filingStatus: 'single',
+        },
+      });
+      assert.equal(res.unsupportedReasons.length, 0, `${st.code} ${year} flagged unsupported`);
+      if (rule.supportStatus === 'no_tax') {
+        assert.equal(res.taxes.state, 0);
+      } else {
+        assert.ok(res.taxes.state > 0, `Expected positive state tax for ${st.code} in ${year} at $104k`);
+      }
+    }
+  }
+});
+
+test('Special state rules: AL fed tax deduction, MD exemption phaseout + county base, UT credit, AR high-income table, SC/RI/ME/WV/VT year diffs', () => {
+  // 1. Alabama: $52,000/yr ($2,000 x 26) Single 2026 -> sliding std ded = $2,500, exemption = $1,500, minus 100% federal tax
+  const al = calculatePaycheckBreakdown({
+    grossPaycheck: 2000,
+    paychecksPerYear: 26,
+    taxConfig: { enabled: true, taxYear: 2026, stateCode: 'AL', filingStatus: 'single' },
+  });
+  assert.equal(al.stateSupportStatus, 'supported');
+  const alAnnualFed = al.taxes.federal * 26;
+  const alTaxable = 52000 - 2500 - 1500 - Math.round(alAnnualFed); // approximate check
+  assert.ok(alTaxable > 0);
+  // Tax without fed deduction would be ~$2,310/yr ($88.85/check); with fed deduction (~$4.1k) it should be ~$2,102/yr (~$80.85/check)
+  assert.ok(al.taxes.state < 85 && al.taxes.state > 75);
+
+  // 2. Maryland: Montgomery 3.20% local applies to MD taxable net income (after std ded & tiered exemption)
+  const mdLow = calculatePaycheckBreakdown({
+    grossPaycheck: 4500,
+    paychecksPerYear: 24, // $108,000 -> in $100k-$125k tier -> 50% exemption ($1,600) + $3,400 std ded = $5,000
+    taxConfig: {
+      enabled: true,
+      taxYear: 2026,
+      stateCode: 'MD',
+      filingStatus: 'single',
+      localCode: 'MD_320',
+    },
+  });
+  // MD taxable = 108000 - 5000 = 103000; 3.20% county = 3296 / 24 = 137.33
+  assert.equal(mdLow.taxes.local, Math.round(((103000 * 0.032) / 24) * 100) / 100);
+
+  const mdHigh = calculatePaycheckBreakdown({
+    grossPaycheck: 8000,
+    paychecksPerYear: 24, // $192,000 -> >$150k -> $0 personal exemption, only $3,400 std ded
+    taxConfig: {
+      enabled: true,
+      taxYear: 2026,
+      stateCode: 'MD',
+      filingStatus: 'single',
+      localCode: 'MD_ANNE_ARUNDEL',
+    },
+  });
+  // MD taxable = 192000 - 3400 = 188600. Anne Arundel = (50000*0.027 + 138600*0.0294)/24 = 226.04
+  assert.equal(
+    mdHigh.taxes.local,
+    Math.round(((50000 * 0.027 + 138600 * 0.0294) / 24) * 100) / 100
+  );
+
+  // 3. Utah: Taxpayer tax credit zeroes out low income and lowers 2026 rate (4.45%) vs 2025 (4.50%)
+  const utLow = calculatePaycheckBreakdown({
+    grossPaycheck: 600,
+    paychecksPerYear: 26, // $15,600/yr Single
+    taxConfig: { enabled: true, taxYear: 2026, stateCode: 'UT', filingStatus: 'single' },
+  });
+  assert.equal(utLow.taxes.state, 0);
+
+  const ut2025 = calculatePaycheckBreakdown({
+    grossPaycheck: 3000,
+    paychecksPerYear: 26,
+    taxConfig: { enabled: true, taxYear: 2025, stateCode: 'UT', filingStatus: 'single' },
+  });
+  const ut2026 = calculatePaycheckBreakdown({
+    grossPaycheck: 3000,
+    paychecksPerYear: 26,
+    taxConfig: { enabled: true, taxYear: 2026, stateCode: 'UT', filingStatus: 'single' },
+  });
+  assert.ok(ut2026.taxes.state < ut2025.taxes.state);
+
+  // 4. Arkansas: high-income bracket override triggers >$94,700 taxable ($110k gross -> $107,530 taxable)
+  const arHigh2026 = calculatePaycheckBreakdown({
+    grossPaycheck: 110000 / 12,
+    paychecksPerYear: 12,
+    taxConfig: { enabled: true, taxYear: 2026, stateCode: 'AR', filingStatus: 'single' },
+  });
+  // High-income table: 4700*0.02 + (107530 - 4700)*0.037 - 29 = 94 + 3804.71 - 29 = 3869.71 / 12 = 322.48
+  assert.equal(arHigh2026.taxes.state, Math.round((3869.71 / 12) * 100) / 100);
+
+  // 5. Rhode Island: 2025 TDI (1.3% cap $89,200) vs 2026 TDI (1.1% cap $100,000) & >$290.8k phases out ded/exempt
+  const ri2025 = calculatePaycheckBreakdown({
+    grossPaycheck: 10000,
+    paychecksPerYear: 26, // $260k > caps
+    taxConfig: { enabled: true, taxYear: 2025, stateCode: 'RI', filingStatus: 'single' },
+  });
+  const ri2026 = calculatePaycheckBreakdown({
+    grossPaycheck: 10000,
+    paychecksPerYear: 26,
+    taxConfig: { enabled: true, taxYear: 2026, stateCode: 'RI', filingStatus: 'single' },
+  });
+  assert.equal(ri2025.taxes.statePayroll, Math.round(((89200 * 0.013) / 26) * 100) / 100);
+  assert.equal(ri2026.taxes.statePayroll, Math.round(((100000 * 0.011) / 26) * 100) / 100);
+
+  // 6. Maine 2026 2% surtax > $1M Single vs 2025
+  const me2025 = calculatePaycheckBreakdown({
+    grossPaycheck: 100000,
+    paychecksPerYear: 12, // $1.2M
+    taxConfig: { enabled: true, taxYear: 2025, stateCode: 'ME', filingStatus: 'single' },
+  });
+  const me2026 = calculatePaycheckBreakdown({
+    grossPaycheck: 100000,
+    paychecksPerYear: 12, // $1.2M
+    taxConfig: { enabled: true, taxYear: 2026, stateCode: 'ME', filingStatus: 'single' },
+  });
+  assert.ok(me2026.taxes.state > me2025.taxes.state);
+
+  // 7. South Carolina 2026 Act 110 vs 2025 & West Virginia 2026 cut vs 2025
+  const sc2025 = calculatePaycheckBreakdown({
+    grossPaycheck: 5000,
+    paychecksPerYear: 12,
+    taxConfig: { enabled: true, taxYear: 2025, stateCode: 'SC', filingStatus: 'single' },
+  });
+  const sc2026 = calculatePaycheckBreakdown({
+    grossPaycheck: 5000,
+    paychecksPerYear: 12,
+    taxConfig: { enabled: true, taxYear: 2026, stateCode: 'SC', filingStatus: 'single' },
+  });
+  assert.ok(sc2026.taxes.state < sc2025.taxes.state);
+
+  const wv2025 = calculatePaycheckBreakdown({
+    grossPaycheck: 5000,
+    paychecksPerYear: 12,
+    taxConfig: { enabled: true, taxYear: 2025, stateCode: 'WV', filingStatus: 'single' },
+  });
+  const wv2026 = calculatePaycheckBreakdown({
+    grossPaycheck: 5000,
+    paychecksPerYear: 12,
+    taxConfig: { enabled: true, taxYear: 2026, stateCode: 'WV', filingStatus: 'single' },
+  });
+  assert.ok(wv2026.taxes.state < wv2025.taxes.state);
 });
 
 test('Social Security wage cap differs between 2025 ($176,100) and 2026 ($184,500), Additional Medicare applies above $200k, and overrides work', () => {

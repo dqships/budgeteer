@@ -153,18 +153,36 @@ function computeStateStandardDeductionOrExemption(
   state: StateRuleSet,
   annualStateAgi: number,
   filingStatus: FilingStatus,
-  taxYear: TaxYear
+  taxYear: TaxYear,
+  annualFedTax = 0
 ): number {
-  if (state.usesFederalStandardDeduction) {
-    return FEDERAL_TABLES[taxYear].standardDeduction[filingStatus];
-  }
-  let deduction = state.standardDeduction?.[filingStatus] ?? 0;
+  let deduction = state.usesFederalStandardDeduction
+    ? FEDERAL_TABLES[taxYear].standardDeduction[filingStatus]
+    : state.standardDeduction?.[filingStatus] ?? 0;
+
+  let deductionPhaseoutFactor = 1;
 
   if (state.slidingStdDeduction) {
     const maxAmt = state.slidingStdDeduction.maxAmount[filingStatus];
     const start = state.slidingStdDeduction.phaseoutStart[filingStatus];
     const excess = Math.max(0, annualStateAgi - start);
     deduction = Math.max(0, maxAmt - excess * state.slidingStdDeduction.phaseoutRate);
+  } else if (state.linearDeductionPhaseout) {
+    const lp = state.linearDeductionPhaseout;
+    const base = lp.baseDeduction[filingStatus];
+    const min = lp.minDeduction?.[filingStatus] ?? 0;
+    const start = lp.startAgi[filingStatus];
+    const end = lp.endAgi[filingStatus];
+    if (annualStateAgi <= start) {
+      deductionPhaseoutFactor = 1;
+      deduction = base;
+    } else if (annualStateAgi >= end || end <= start) {
+      deductionPhaseoutFactor = 0;
+      deduction = min;
+    } else {
+      deductionPhaseoutFactor = Math.max(0, 1 - (annualStateAgi - start) / (end - start));
+      deduction = min + (base - min) * deductionPhaseoutFactor;
+    }
   }
 
   let exemption = state.personalExemption?.[filingStatus] ?? 0;
@@ -175,8 +193,84 @@ function computeStateStandardDeductionOrExemption(
       exemption = Math.max(0, exemption - steps * state.exemptionPhaseout.reductionPerStep);
     }
   }
+  if (state.tieredExemptionSteps && exemption > 0) {
+    const te = state.tieredExemptionSteps;
+    const start = te.startAgi[filingStatus];
+    if (annualStateAgi > start && te.factors.length > 0) {
+      const idx = Math.min(
+        te.factors.length - 1,
+        Math.floor((annualStateAgi - start - 1e-6) / te.stepWidth)
+      );
+      exemption = exemption * (te.factors[Math.max(0, idx)] ?? 0);
+    }
+  }
+  if (state.linearDeductionPhaseout?.alsoPhasesExemption && exemption > 0) {
+    exemption = exemption * deductionPhaseoutFactor;
+  }
 
-  return deduction + exemption;
+  const fedTaxDed = state.deductsFederalTax ? Math.max(0, annualFedTax) : 0;
+
+  return deduction + exemption + fedTaxDed;
+}
+
+function computeAnnualStateTax(params: {
+  stateRules: StateRuleSet;
+  annualStateGross: number;
+  annualFedGross: number;
+  annualFedTax: number;
+  filingStatus: FilingStatus;
+  taxYear: TaxYear;
+}): { stateAnnual: number; stateTaxable: number } {
+  const { stateRules, annualStateGross, annualFedGross, annualFedTax, filingStatus, taxYear } =
+    params;
+  if (stateRules.supportStatus !== 'supported' || !stateRules.brackets) {
+    return { stateAnnual: 0, stateTaxable: 0 };
+  }
+
+  const stateDed = computeStateStandardDeductionOrExemption(
+    stateRules,
+    annualStateGross,
+    filingStatus,
+    taxYear,
+    annualFedTax
+  );
+  const stateTaxable = Math.max(0, annualStateGross - stateDed);
+
+  const activeBrackets =
+    stateRules.highIncomeBracketOverride &&
+    stateTaxable > stateRules.highIncomeBracketOverride.minTaxableIncome
+      ? stateRules.highIncomeBracketOverride.brackets[filingStatus]
+      : stateRules.brackets[filingStatus];
+
+  let stateAnnual = applyBrackets(stateTaxable, activeBrackets);
+
+  if (stateRules.surcharge && stateTaxable > stateRules.surcharge.threshold) {
+    stateAnnual += (stateTaxable - stateRules.surcharge.threshold) * stateRules.surcharge.rate;
+  }
+  if (stateRules.surchargeByStatus) {
+    const thresh = stateRules.surchargeByStatus.thresholds[filingStatus];
+    if (stateTaxable > thresh) {
+      stateAnnual += (stateTaxable - thresh) * stateRules.surchargeByStatus.rate;
+    }
+  }
+  if (stateRules.minTaxOverAgi && annualFedGross > stateRules.minTaxOverAgi.agiThreshold) {
+    stateAnnual = Math.max(stateAnnual, annualFedGross * stateRules.minTaxOverAgi.rate);
+  }
+  if (stateRules.exemptionCredit) {
+    stateAnnual = Math.max(0, stateAnnual - stateRules.exemptionCredit[filingStatus]);
+  }
+  if (stateRules.taxpayerTaxCredit) {
+    const fedStdDed = FEDERAL_TABLES[taxYear].standardDeduction[filingStatus];
+    const maxCredit = fedStdDed * stateRules.taxpayerTaxCredit.rateOnFederalStdDed;
+    const excessAgi = Math.max(
+      0,
+      annualStateGross - stateRules.taxpayerTaxCredit.phaseoutStart[filingStatus]
+    );
+    const credit = Math.max(0, maxCredit - excessAgi * stateRules.taxpayerTaxCredit.phaseoutRate);
+    stateAnnual = Math.max(0, stateAnnual - credit);
+  }
+
+  return { stateAnnual, stateTaxable };
 }
 
 export function calculatePaycheckBreakdown(params: {
@@ -310,6 +404,7 @@ export function calculatePaycheckBreakdown(params: {
   let calcStatePayroll = 0;
   let calcLocal = 0;
   let annualStateTaxLiability = 0;
+  let stateTaxableForLocal = 0;
 
   if (stateCode && stateRules) {
     stateSupportStatus = stateRules.supportStatus;
@@ -318,23 +413,17 @@ export function calculatePaycheckBreakdown(params: {
         stateRules.unsupportedReason || `${stateRules.name} income tax rules are not yet supported.`
       );
     } else if (stateRules.supportStatus === 'supported' && stateRules.brackets) {
-      const stateDed = computeStateStandardDeductionOrExemption(
+      const stateResult = computeAnnualStateTax({
         stateRules,
         annualStateGross,
+        annualFedGross,
+        annualFedTax: annualFedAfterCredits,
         filingStatus,
-        taxYear
-      );
-      const stateTaxable = Math.max(0, annualStateGross - stateDed);
-      let stateAnnual = applyBrackets(stateTaxable, stateRules.brackets[filingStatus]);
-      if (stateRules.surcharge && stateTaxable > stateRules.surcharge.threshold) {
-        stateAnnual +=
-          (stateTaxable - stateRules.surcharge.threshold) * stateRules.surcharge.rate;
-      }
-      if (stateRules.exemptionCredit) {
-        stateAnnual = Math.max(0, stateAnnual - stateRules.exemptionCredit[filingStatus]);
-      }
-      annualStateTaxLiability = stateAnnual;
-      calcState = round2(stateAnnual / paychecksPerYear);
+        taxYear,
+      });
+      annualStateTaxLiability = stateResult.stateAnnual;
+      stateTaxableForLocal = stateResult.stateTaxable;
+      calcState = round2(stateResult.stateAnnual / paychecksPerYear);
     }
 
     if (stateRules.nonConforming401kTaxable && preTaxFederalDeductions > preTaxStateDeductions) {
@@ -358,25 +447,30 @@ export function calculatePaycheckBreakdown(params: {
     }
     calcStatePayroll = round2(calcStatePayroll);
 
-    // Local Taxes (NYC, Yonkers, Philadelphia, or explicit custom rate)
+    // Local Taxes (NYC, Yonkers, MD counties, Philadelphia, OH cities, or custom rate)
     const localCode = config.localCode ?? '';
     if (localCode && localCode !== 'NONE') {
       if (localCode === 'CUSTOM') {
         const rate = Math.max(0, config.customLocalRate ?? 0);
-        calcLocal = round2((annualStateGross * rate) / paychecksPerYear);
+        const baseWages = stateCode === 'MD' ? stateTaxableForLocal : annualStateGross;
+        calcLocal = round2((baseWages * rate) / paychecksPerYear);
       } else {
         const localOpt = stateRules.localOptions?.find((l) => l.code === localCode);
         if (localOpt) {
           if (localOpt.kind === 'brackets' && localOpt.brackets) {
-            const nyDed = stateRules.standardDeduction?.[filingStatus] ?? 0;
-            const localTaxable = Math.max(0, annualStateGross - nyDed);
+            const localTaxable =
+              localOpt.taxBase === 'state_taxable'
+                ? stateTaxableForLocal
+                : Math.max(0, annualStateGross - (stateRules.standardDeduction?.[filingStatus] ?? 0));
             calcLocal = round2(
               applyBrackets(localTaxable, localOpt.brackets[filingStatus]) / paychecksPerYear
             );
           } else if (localOpt.kind === 'surcharge_on_state' && localOpt.surchargeRate) {
             calcLocal = round2((annualStateTaxLiability * localOpt.surchargeRate) / paychecksPerYear);
           } else if (localOpt.kind === 'flat' && localOpt.flatRate) {
-            calcLocal = round2((annualFicaGross * localOpt.flatRate) / paychecksPerYear);
+            const localBase =
+              localOpt.taxBase === 'state_taxable' ? stateTaxableForLocal : annualFicaGross;
+            calcLocal = round2((localBase * localOpt.flatRate) / paychecksPerYear);
           }
         } else {
           unsupportedReasons.push(`Selected local tax (${localCode}) is not supported for ${stateRules.name}.`);
@@ -501,18 +595,27 @@ export function calculateBonusNetAmount(params: {
   let stateTax = 0;
   const stateRules = getEffectiveStateRules(taxYear, config.stateCode);
   if (stateRules?.supportStatus === 'supported' && stateRules.brackets) {
-    const baseStateTax = applyBrackets(
-      Math.max(0, params.annualBaseWages - (stateRules.standardDeduction?.[filingStatus] ?? 0)),
-      stateRules.brackets[filingStatus]
+    const baseFed = applyBrackets(
+      Math.max(0, params.annualBaseWages - fedTable.standardDeduction[filingStatus]),
+      fedTable.brackets[filingStatus]
     );
-    const withBonusStateTax = applyBrackets(
-      Math.max(
-        0,
-        params.annualBaseWages + gross - (stateRules.standardDeduction?.[filingStatus] ?? 0)
-      ),
-      stateRules.brackets[filingStatus]
-    );
-    stateTax = Math.max(0, withBonusStateTax - baseStateTax);
+    const baseState = computeAnnualStateTax({
+      stateRules,
+      annualStateGross: params.annualBaseWages,
+      annualFedGross: params.annualBaseWages,
+      annualFedTax: baseFed,
+      filingStatus,
+      taxYear,
+    }).stateAnnual;
+    const withBonusState = computeAnnualStateTax({
+      stateRules,
+      annualStateGross: params.annualBaseWages + gross,
+      annualFedGross: params.annualBaseWages + gross,
+      annualFedTax: baseFed + federalTax,
+      filingStatus,
+      taxYear,
+    }).stateAnnual;
+    stateTax = Math.max(0, withBonusState - baseState);
   }
 
   // State payroll on bonus (respecting wage caps)
