@@ -254,6 +254,8 @@ export default function App() {
           <IncomeView
             incomes={state.incomes}
             selectedPeriod={state.selectedPeriod}
+            totalPeriodGrossIncome={summary.totalGrossIncome}
+            totalPeriodTaxes={summary.totalTaxes}
             totalPeriodIncome={summary.totalIncome}
             onAdd={() => setModalTarget({ type: 'income' })}
             onEdit={(item) => setModalTarget({ type: 'income', item })}
@@ -285,6 +287,12 @@ export default function App() {
             onAdd={() => setModalTarget({ type: 'savings' })}
             onEdit={(item) => setModalTarget({ type: 'savings', item })}
             onUpdateGoal={handleSaveSavings}
+            onAdjustStartingBalance={(delta) =>
+              updateState((prev) => ({
+                ...prev,
+                startingBalance: Math.round((prev.startingBalance + delta + Number.EPSILON) * 100) / 100,
+              }))
+            }
             onToggle={handleToggleSavings}
             onDelete={handleDeleteSavings}
           />

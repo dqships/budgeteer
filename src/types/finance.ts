@@ -28,6 +28,9 @@ export interface IncomeSource {
   customMode?: CustomScheduleMode;
   customIntervalDays?: number;
   customMonthDays?: number[]; // e.g. [1, 15]
+  // Tax withholding (optional; blank or 0 = no tax deducted)
+  taxState?: string; // '' or 2-letter US state code
+  taxPerPaycheck?: number; // exact dollar amount withheld per payment/paycheck
   isActive: boolean;
   notes?: string;
 }
@@ -57,8 +60,15 @@ export interface ExpenseItem {
 }
 
 export type SavingsContributionMethod = 'percentage' | 'fixed';
-export type SavingsContributionMode = 'automatic' | 'manual';
 export type SavingsFixedCadence = 'per_paycheck' | 'weekly' | 'biweekly' | 'monthly';
+
+export interface SavingsTransaction {
+  id: string;
+  date: string; // YYYY-MM-DD
+  type: 'deposit' | 'withdrawal';
+  amount: number;
+  note?: string;
+}
 
 export interface SavingsGoal {
   id: string;
@@ -66,13 +76,13 @@ export interface SavingsGoal {
   targetAmount: number;
   currentSaved: number;
   targetDate?: string;
+  autoEnabled: boolean; // true = automatic paycheck/schedule distributions; false = manual add/remove only
   contributionMethod: SavingsContributionMethod;
-  contributionMode: SavingsContributionMode;
   percentageValue: number; // 0 - 100
   fixedAmount: number;
   fixedCadence: SavingsFixedCadence;
-  manualMonthlyAmount: number;
   transferDayOfMonth: number; // 1 - 31
+  transactions: SavingsTransaction[];
   isActive: boolean;
 }
 
@@ -92,7 +102,9 @@ export interface FinanceState {
 
 export interface PeriodSummary {
   period: BalancePeriod;
-  totalIncome: number;
+  totalGrossIncome: number;
+  totalTaxes: number;
+  totalIncome: number; // net take-home income after taxes
   totalExpenses: number;
   fixedExpenses: number;
   variableExpenses: number;
@@ -113,7 +125,7 @@ export interface CashFlowEvent {
   description: string;
   subtitle: string;
   type: CashFlowEventType;
-  amount: number; // positive for income, negative for expense/savings
+  amount: number; // positive for net income, negative for expense/savings
   runningBalance: number;
   sourceId: string;
   isNegativeBalance: boolean;

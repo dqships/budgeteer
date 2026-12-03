@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { X } from 'lucide-react';
+import { Calculator, X } from 'lucide-react';
 import {
   CustomScheduleMode,
   ExpenseFrequency,
@@ -9,11 +9,11 @@ import {
   IncomeFrequency,
   IncomeSource,
   SavingsContributionMethod,
-  SavingsContributionMode,
   SavingsFixedCadence,
   SavingsGoal,
 } from '../types/finance';
 import { formatCurrency, toISODate } from '../utils/financeMath';
+import { estimatePaycheckTax, US_STATES } from '../utils/statesTax';
 
 export type ModalTarget =
   | { type: 'income'; item?: IncomeSource }
@@ -82,6 +82,8 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
   const [incCustomMode, setIncCustomMode] = useState<CustomScheduleMode>('monthDays');
   const [incCustomInterval, setIncCustomInterval] = useState('10');
   const [incCustomMonthDays, setIncCustomMonthDays] = useState('1, 15');
+  const [incTaxState, setIncTaxState] = useState('');
+  const [incTaxPerPaycheck, setIncTaxPerPaycheck] = useState('');
 
   // Expense state
   const [expName, setExpName] = useState('');
@@ -96,15 +98,14 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
 
   // Savings state
   const [savName, setSavName] = useState('');
-  const [savTarget, setSavTarget] = useState('5000');
+  const [savTarget, setSavTarget] = useState('1000');
   const [savCurrent, setSavCurrent] = useState('0');
   const [savTargetDate, setSavTargetDate] = useState('');
-  const [savMode, setSavMode] = useState<SavingsContributionMode>('automatic');
+  const [savAutoEnabled, setSavAutoEnabled] = useState(true);
   const [savMethod, setSavMethod] = useState<SavingsContributionMethod>('percentage');
   const [savPct, setSavPct] = useState('10');
   const [savFixedAmt, setSavFixedAmt] = useState('150');
   const [savFixedCadence, setSavFixedCadence] = useState<SavingsFixedCadence>('per_paycheck');
-  const [savManualMonthly, setSavManualMonthly] = useState('300');
   const [savTransferDay, setSavTransferDay] = useState('25');
 
   const [error, setError] = useState<string | null>(null);
@@ -128,6 +129,10 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
         setIncCustomMode(item.customMode ?? 'monthDays');
         setIncCustomInterval(String(item.customIntervalDays ?? 10));
         setIncCustomMonthDays((item.customMonthDays ?? [1, 15]).join(', '));
+        setIncTaxState(item.taxState ?? '');
+        setIncTaxPerPaycheck(
+          item.taxPerPaycheck && item.taxPerPaycheck > 0 ? String(item.taxPerPaycheck) : ''
+        );
       } else {
         setIncName('');
         setIncFreq('biweekly');
@@ -142,6 +147,8 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
         setIncCustomMode('monthDays');
         setIncCustomInterval('10');
         setIncCustomMonthDays('1, 15');
+        setIncTaxState('');
+        setIncTaxPerPaycheck('');
       }
     } else if (target.type === 'expense') {
       const item = target.item;
@@ -173,30 +180,78 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
         setSavTarget(String(item.targetAmount || ''));
         setSavCurrent(String(item.currentSaved || 0));
         setSavTargetDate(item.targetDate || '');
-        setSavMode(item.contributionMode);
+        setSavAutoEnabled(item.autoEnabled);
         setSavMethod(item.contributionMethod);
         setSavPct(String(item.percentageValue || 0));
         setSavFixedAmt(String(item.fixedAmount || 0));
         setSavFixedCadence(item.fixedCadence);
-        setSavManualMonthly(String(item.manualMonthlyAmount || 0));
         setSavTransferDay(String(item.transferDayOfMonth || 25));
       } else {
         setSavName('');
-        setSavTarget('5000');
+        setSavTarget('1000');
         setSavCurrent('0');
         setSavTargetDate('');
-        setSavMode('automatic');
+        setSavAutoEnabled(true);
         setSavMethod('percentage');
         setSavPct('10');
         setSavFixedAmt('150');
         setSavFixedCadence('per_paycheck');
-        setSavManualMonthly('300');
         setSavTransferDay('25');
       }
     }
   }, [target, todayIso]);
 
   if (!target) return null;
+
+  const getCurrentGrossPaycheckAndCount = (): { gross: number; paychecksPerYear: number } => {
+    if (incFreq === 'hourly') {
+      const r = Number(incHourlyRate) || 0;
+      const h = Number(incHoursPerWeek) || 0;
+      if (incHourlyCadence === 'weekly') return { gross: r * h, paychecksPerYear: 52 };
+      if (incHourlyCadence === 'biweekly') return { gross: r * h * 2, paychecksPerYear: 26 };
+      return { gross: (r * h * 52) / 12, paychecksPerYear: 12 };
+    }
+    const amt = Number(incAmount) || 0;
+    if (incFreq === 'daily') {
+      const days = Math.min(7, Math.max(1, Number(incDaysPerWeek) || 5));
+      return { gross: amt, paychecksPerYear: days * 52 };
+    }
+    if (incFreq === 'weekly') return { gross: amt, paychecksPerYear: 52 };
+    if (incFreq === 'biweekly') return { gross: amt, paychecksPerYear: 26 };
+    if (incFreq === 'monthly') return { gross: amt, paychecksPerYear: 12 };
+    if (incCustomMode === 'monthDays') {
+      const daysCount = Math.max(
+        1,
+        incCustomMonthDays
+          .split(',')
+          .map((s) => parseInt(s.trim(), 10))
+          .filter((n) => !Number.isNaN(n) && n >= 1 && n <= 31).length
+      );
+      return { gross: amt, paychecksPerYear: daysCount * 12 };
+    }
+    const interval = Math.max(1, Number(incCustomInterval) || 30);
+    return { gross: amt, paychecksPerYear: 365 / interval };
+  };
+
+  const handleStateChange = (newCode: string) => {
+    setIncTaxState(newCode);
+    if (!newCode) {
+      setIncTaxPerPaycheck('');
+      return;
+    }
+    const { gross, paychecksPerYear } = getCurrentGrossPaycheckAndCount();
+    if (gross > 0 && incTaxPerPaycheck.trim() === '') {
+      const est = estimatePaycheckTax(gross * paychecksPerYear, paychecksPerYear, newCode);
+      setIncTaxPerPaycheck(est > 0 ? String(est) : '');
+    }
+  };
+
+  const handleEstimateTax = () => {
+    const { gross, paychecksPerYear } = getCurrentGrossPaycheckAndCount();
+    if (!(gross > 0)) return;
+    const est = estimatePaycheckTax(gross * paychecksPerYear, paychecksPerYear, incTaxState);
+    setIncTaxPerPaycheck(String(est));
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -208,6 +263,8 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
         setError('Please enter a name for this income source.');
         return;
       }
+
+      const parsedTax = Math.max(0, Number(incTaxPerPaycheck) || 0);
 
       if (incFreq === 'hourly') {
         const rate = Number(incHourlyRate);
@@ -227,6 +284,8 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
           dayOfWeek: incDayOfWeek,
           dayOfMonth: Math.min(31, Math.max(1, Number(incDayOfMonth) || 1)),
           anchorDate: incAnchorDate || todayIso,
+          taxState: incTaxState,
+          taxPerPaycheck: parsedTax,
           isActive: target.item?.isActive ?? true,
         });
         onClose();
@@ -261,6 +320,8 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
         customMode: incCustomMode,
         customIntervalDays: Math.max(1, Number(incCustomInterval) || 14),
         customMonthDays: parsedMonthDays.length > 0 ? parsedMonthDays : [1, 15],
+        taxState: incTaxState,
+        taxPerPaycheck: parsedTax,
         isActive: target.item?.isActive ?? true,
       });
       onClose();
@@ -311,7 +372,6 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
 
     const pctVal = Math.min(100, Math.max(0, Number(savPct) || 0));
     const fixedVal = Math.max(0, Number(savFixedAmt) || 0);
-    const manualVal = Math.max(0, Number(savManualMonthly) || 0);
 
     onSaveSavings({
       id: target.item?.id ?? generateId('sav'),
@@ -319,25 +379,21 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
       targetAmount: targetAmt,
       currentSaved: currentAmt,
       targetDate: savTargetDate || '',
-      contributionMode: savMode,
+      autoEnabled: savAutoEnabled,
       contributionMethod: savMethod,
       percentageValue: pctVal,
       fixedAmount: fixedVal,
       fixedCadence: savFixedCadence,
-      manualMonthlyAmount: manualVal,
       transferDayOfMonth: Math.min(31, Math.max(1, Number(savTransferDay) || 25)),
+      transactions: target.item?.transactions ?? [],
       isActive: target.item?.isActive ?? true,
     });
     onClose();
   };
 
-  const hourlyPreviewPaycheck = (() => {
-    const r = Number(incHourlyRate) || 0;
-    const h = Number(incHoursPerWeek) || 0;
-    if (incHourlyCadence === 'weekly') return r * h;
-    if (incHourlyCadence === 'biweekly') return r * h * 2;
-    return (r * h * 52) / 12;
-  })();
+  const { gross: previewGrossPaycheck } = getCurrentGrossPaycheckAndCount();
+  const previewTax = Math.min(previewGrossPaycheck, Math.max(0, Number(incTaxPerPaycheck) || 0));
+  const previewNetPaycheck = Math.max(0, previewGrossPaycheck - previewTax);
 
   const title =
     target.type === 'income'
@@ -360,7 +416,6 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
       aria-labelledby="modal-title"
     >
       <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl border border-slate-200 shadow-xl max-h-[92vh] flex flex-col">
-        {/* Grab handle on mobile */}
         <div className="sm:hidden pt-3 pb-1 flex justify-center">
           <div className="w-10 h-1.5 rounded-full bg-slate-300" />
         </div>
@@ -501,16 +556,16 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                   </div>
 
                   <div className="text-xs text-slate-600 flex items-center justify-between pt-2 border-t border-slate-200">
-                    <span>Estimated paycheck</span>
+                    <span>Estimated gross paycheck</span>
                     <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                      {formatCurrency(hourlyPreviewPaycheck)}
+                      {formatCurrency(previewGrossPaycheck)}
                     </span>
                   </div>
                 </div>
               ) : (
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                    Amount per {incFreq === 'custom' ? 'payment' : incFreq.replace('ly', '')} ($)
+                    Gross amount per {incFreq === 'custom' ? 'payment' : incFreq.replace('ly', '')} ($)
                   </label>
                   <input
                     type="number"
@@ -670,6 +725,91 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                   )}
                 </div>
               )}
+
+              {/* Optional Taxes & Withholding */}
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-800">
+                      Taxes & Withholding (Optional)
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      Leave blank for side hustles or if entering net take-home pay
+                    </p>
+                  </div>
+                  {incTaxPerPaycheck !== '' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIncTaxState('');
+                        setIncTaxPerPaycheck('');
+                      }}
+                      className="text-xs font-medium text-slate-500 hover:text-slate-900 underline underline-offset-2 shrink-0"
+                    >
+                      Clear tax
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      State worked in
+                    </label>
+                    <select
+                      value={incTaxState}
+                      onChange={(e) => handleStateChange(e.target.value)}
+                      className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl"
+                    >
+                      <option value="">None / Leave blank</option>
+                      {US_STATES.map((st) => (
+                        <option key={st.code} value={st.code}>
+                          {st.name} ({st.code})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs font-medium text-slate-700">
+                        Tax per paycheck ($)
+                      </label>
+                      {incTaxState && previewGrossPaycheck > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleEstimateTax}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-700 hover:text-slate-900 underline underline-offset-2"
+                        >
+                          <Calculator className="w-3 h-3" aria-hidden="true" />
+                          <span>Estimate</span>
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      value={incTaxPerPaycheck}
+                      onChange={(e) => setIncTaxPerPaycheck(e.target.value)}
+                      placeholder="0 (blank)"
+                      className="w-full min-h-[44px] px-3 py-2 font-mono text-sm tabular-nums bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
+                    />
+                  </div>
+                </div>
+
+                {previewGrossPaycheck > 0 && (
+                  <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-slate-500 font-mono tabular-nums">
+                      Gross {formatCurrency(previewGrossPaycheck)} − Tax{' '}
+                      {formatCurrency(previewTax)}
+                    </span>
+                    <span className="font-mono font-semibold text-emerald-700 tabular-nums">
+                      Net take-home: {formatCurrency(previewNetPaycheck)}
+                    </span>
+                  </div>
+                )}
+              </div>
             </>
           )}
 
@@ -967,43 +1107,43 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                 />
               </div>
 
-              {/* Contribution management mode */}
+              {/* Automated Distributions Toggle */}
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                    Contribution management
+                    Automated paycheck distributions
                   </label>
                   <div className="grid grid-cols-2 gap-1.5">
                     <button
                       type="button"
-                      onClick={() => setSavMode('automatic')}
+                      onClick={() => setSavAutoEnabled(true)}
                       className={`min-h-[40px] px-3 py-2 text-xs font-medium rounded-lg border ${
-                        savMode === 'automatic'
+                        savAutoEnabled
                           ? 'bg-slate-900 text-white border-slate-900'
                           : 'bg-white text-slate-700 border-slate-200'
                       }`}
                     >
-                      Automatic (Paycheck-linked)
+                      Automated ON
                     </button>
                     <button
                       type="button"
-                      onClick={() => setSavMode('manual')}
+                      onClick={() => setSavAutoEnabled(false)}
                       className={`min-h-[40px] px-3 py-2 text-xs font-medium rounded-lg border ${
-                        savMode === 'manual'
+                        !savAutoEnabled
                           ? 'bg-slate-900 text-white border-slate-900'
                           : 'bg-white text-slate-700 border-slate-200'
                       }`}
                     >
-                      Manual Allocation
+                      Manual Only (Auto OFF)
                     </button>
                   </div>
                 </div>
 
-                {savMode === 'automatic' ? (
+                {savAutoEnabled ? (
                   <>
                     <div>
                       <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                        Contribution method
+                        Automated contribution method
                       </label>
                       <div className="grid grid-cols-2 gap-1.5">
                         <button
@@ -1034,7 +1174,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                     {savMethod === 'percentage' ? (
                       <div>
                         <label className="block text-xs font-medium text-slate-700 mb-1">
-                          Percentage of income (%)
+                          Percentage of net paycheck (%)
                         </label>
                         <input
                           type="number"
@@ -1046,7 +1186,8 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                           className="w-full min-h-[44px] px-3.5 py-2 font-mono text-sm tabular-nums bg-white border border-slate-300 rounded-xl"
                         />
                         <p className="text-xs text-slate-500 mt-1">
-                          Automatically deducts {savPct || 0}% whenever a paycheck lands.
+                          Allocates {savPct || 0}% from each paycheck automatically. You can still
+                          add or remove funds manually anytime.
                         </p>
                       </div>
                     ) : (
@@ -1101,34 +1242,11 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                     )}
                   </>
                 ) : (
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Monthly amount ($)
-                      </label>
-                      <input
-                        type="number"
-                        step="1"
-                        min="0"
-                        value={savManualMonthly}
-                        onChange={(e) => setSavManualMonthly(e.target.value)}
-                        className="w-full min-h-[44px] px-3 py-2 font-mono text-sm tabular-nums bg-white border border-slate-300 rounded-xl"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Transfer day (1–31)
-                      </label>
-                      <input
-                        type="number"
-                        min="1"
-                        max="31"
-                        value={savTransferDay}
-                        onChange={(e) => setSavTransferDay(e.target.value)}
-                        className="w-full min-h-[44px] px-3 py-2 font-mono text-sm tabular-nums bg-white border border-slate-300 rounded-xl"
-                      />
-                    </div>
-                  </div>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    Automated paycheck deductions are disabled for this goal ($0 planned
+                    automatically). Use <strong>+ Add</strong> and <strong>− Remove</strong> on the
+                    goal anytime to record deposits or withdrawals.
+                  </p>
                 )}
               </div>
             </>

@@ -146,11 +146,18 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                     onClick={() => onNavigateTab('income')}
                     className="group inline-flex items-center gap-1.5 text-sm font-medium text-slate-900 hover:text-slate-600 transition-colors"
                   >
-                    <span>Total income</span>
+                    <span>{summary.totalTaxes > 0 ? 'Total net income' : 'Total income'}</span>
                     <ArrowRight className="w-3.5 h-3.5 text-slate-400 group-hover:translate-x-0.5 transition-transform" />
                   </button>
-                  <div className="text-xs text-slate-500">
+                  <div className="text-xs text-slate-500 tabular-nums">
                     {incomeCount} active {incomeCount === 1 ? 'source' : 'sources'}
+                    {summary.totalTaxes > 0 && (
+                      <>
+                        {' · '}
+                        Gross {formatCurrency(summary.totalGrossIncome)} −{' '}
+                        {formatCurrency(summary.totalTaxes)} taxes
+                      </>
+                    )}
                   </div>
                 </div>
                 <span className="font-mono text-base font-medium tabular-nums text-emerald-700 shrink-0">

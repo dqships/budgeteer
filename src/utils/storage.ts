@@ -1,30 +1,60 @@
 import { createSampleFinanceState } from '../data/sampleData';
-import { FinanceState } from '../types/finance';
+import { FinanceState, IncomeSource, SavingsGoal } from '../types/finance';
 
 const STORAGE_KEY = 'clearflow_finance_state_v1';
 const IDB_NAME = 'clearflow_db';
 const IDB_STORE = 'state_store';
 const IDB_KEY = 'primary_state';
 
-function isValidFinanceState(candidate: unknown): candidate is FinanceState {
-  if (!candidate || typeof candidate !== 'object') return false;
-  const obj = candidate as Partial<FinanceState>;
-  return (
-    typeof obj.startingBalance === 'number' &&
-    Array.isArray(obj.incomes) &&
-    Array.isArray(obj.expenses) &&
-    Array.isArray(obj.savingsGoals)
-  );
+function migrateFinanceState(raw: unknown): FinanceState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Partial<FinanceState>;
+  if (
+    typeof obj.startingBalance !== 'number' ||
+    !Array.isArray(obj.incomes) ||
+    !Array.isArray(obj.expenses) ||
+    !Array.isArray(obj.savingsGoals)
+  ) {
+    return null;
+  }
+
+  const incomes: IncomeSource[] = obj.incomes.map((inc) => ({
+    ...inc,
+    taxState: inc.taxState ?? '',
+    taxPerPaycheck: typeof inc.taxPerPaycheck === 'number' ? inc.taxPerPaycheck : 0,
+  }));
+
+  const savingsGoals: SavingsGoal[] = obj.savingsGoals.map((goal) => {
+    const legacy = goal as unknown as { contributionMode?: string; autoEnabled?: boolean };
+    const autoEnabled =
+      typeof legacy.autoEnabled === 'boolean'
+        ? legacy.autoEnabled
+        : legacy.contributionMode !== 'manual';
+
+    return {
+      ...goal,
+      autoEnabled,
+      transactions: Array.isArray(goal.transactions) ? goal.transactions : [],
+    };
+  });
+
+  return {
+    startingBalance: obj.startingBalance,
+    selectedPeriod: obj.selectedPeriod ?? 'monthly',
+    cashFlowHorizon: obj.cashFlowHorizon ?? 'this_month',
+    incomes,
+    expenses: obj.expenses,
+    savingsGoals,
+    updatedAt: obj.updatedAt ?? new Date().toISOString(),
+  };
 }
 
 export function loadInitialStateSync(): FinanceState {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw);
-      if (isValidFinanceState(parsed)) {
-        return parsed;
-      }
+      const migrated = migrateFinanceState(JSON.parse(raw));
+      if (migrated) return migrated;
     }
   } catch {
     // ignore corrupted localStorage and fall back cleanly
@@ -63,11 +93,7 @@ export async function loadFromIndexedDB(): Promise<FinanceState | null> {
       const store = tx.objectStore(IDB_STORE);
       const req = store.get(IDB_KEY);
       req.onsuccess = () => {
-        if (isValidFinanceState(req.result)) {
-          resolve(req.result);
-        } else {
-          resolve(null);
-        }
+        resolve(migrateFinanceState(req.result));
       };
       req.onerror = () => resolve(null);
     } catch {
@@ -100,11 +126,7 @@ export async function persistFinanceState(state: FinanceState): Promise<void> {
 
 export function validateImportedState(jsonText: string): FinanceState | null {
   try {
-    const parsed = JSON.parse(jsonText);
-    if (isValidFinanceState(parsed)) {
-      return parsed;
-    }
-    return null;
+    return migrateFinanceState(JSON.parse(jsonText));
   } catch {
     return null;
   }

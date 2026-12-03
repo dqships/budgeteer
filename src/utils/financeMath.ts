@@ -54,38 +54,32 @@ export function formatCurrency(value: number, options?: { signed?: boolean; deci
   return `$${formatted}`;
 }
 
-export function getAnnualIncomeAmount(income: IncomeSource): number {
-  if (!income.isActive) return 0;
+export function getIncomePaychecksPerYear(income: IncomeSource): number {
   switch (income.frequency) {
     case 'hourly': {
-      const rate = Math.max(0, income.hourlyRate ?? 0);
-      const hours = Math.max(0, income.hoursPerWeek ?? 0);
-      return rate * hours * 52;
+      const cadence = income.hourlyPayCadence ?? 'biweekly';
+      return cadence === 'weekly' ? 52 : cadence === 'biweekly' ? 26 : 12;
     }
-    case 'daily': {
-      const daysPerWeek = Math.min(7, Math.max(1, income.daysPerWeek ?? 5));
-      return Math.max(0, income.amount) * daysPerWeek * 52;
-    }
+    case 'daily':
+      return Math.min(7, Math.max(1, income.daysPerWeek ?? 5)) * 52;
     case 'weekly':
-      return Math.max(0, income.amount) * 52;
+      return 52;
     case 'biweekly':
-      return Math.max(0, income.amount) * 26;
+      return 26;
     case 'monthly':
-      return Math.max(0, income.amount) * 12;
+      return 12;
     case 'custom': {
       if (income.customMode === 'monthDays') {
-        const count = Math.max(1, income.customMonthDays?.length ?? 1);
-        return Math.max(0, income.amount) * count * 12;
+        return Math.max(1, income.customMonthDays?.length ?? 1) * 12;
       }
-      const interval = Math.max(1, income.customIntervalDays ?? 30);
-      return Math.max(0, income.amount) * (365 / interval);
+      return 365 / Math.max(1, income.customIntervalDays ?? 30);
     }
     default:
-      return 0;
+      return 12;
   }
 }
 
-export function getIncomePaycheckAmount(income: IncomeSource): number {
+export function getIncomePaycheckGross(income: IncomeSource): number {
   if (income.frequency === 'hourly') {
     const rate = Math.max(0, income.hourlyRate ?? 0);
     const hours = Math.max(0, income.hoursPerWeek ?? 0);
@@ -95,6 +89,39 @@ export function getIncomePaycheckAmount(income: IncomeSource): number {
     return roundCurrency((rate * hours * 52) / 12);
   }
   return roundCurrency(Math.max(0, income.amount));
+}
+
+export function getIncomePaycheckTax(income: IncomeSource): number {
+  const gross = getIncomePaycheckGross(income);
+  const tax = Math.max(0, income.taxPerPaycheck ?? 0);
+  return roundCurrency(Math.min(gross, tax));
+}
+
+export function getIncomePaycheckAmount(income: IncomeSource): number {
+  return roundCurrency(Math.max(0, getIncomePaycheckGross(income) - getIncomePaycheckTax(income)));
+}
+
+export function getAnnualGrossIncomeAmount(income: IncomeSource): number {
+  if (!income.isActive) return 0;
+  return getIncomePaycheckGross(income) * getIncomePaychecksPerYear(income);
+}
+
+export function getAnnualTaxAmount(income: IncomeSource): number {
+  if (!income.isActive) return 0;
+  return getIncomePaycheckTax(income) * getIncomePaychecksPerYear(income);
+}
+
+export function getAnnualIncomeAmount(income: IncomeSource): number {
+  if (!income.isActive) return 0;
+  return Math.max(0, getAnnualGrossIncomeAmount(income) - getAnnualTaxAmount(income));
+}
+
+export function getPeriodGrossIncomeAmount(income: IncomeSource, period: BalancePeriod): number {
+  return roundCurrency(getAnnualGrossIncomeAmount(income) / PERIOD_DIVISOR_FROM_ANNUAL[period]);
+}
+
+export function getPeriodTaxAmount(income: IncomeSource, period: BalancePeriod): number {
+  return roundCurrency(getAnnualTaxAmount(income) / PERIOD_DIVISOR_FROM_ANNUAL[period]);
 }
 
 export function getPeriodIncomeAmount(income: IncomeSource, period: BalancePeriod): number {
@@ -130,40 +157,20 @@ export function getAnnualPaycheckCount(incomes: IncomeSource[]): number {
   let count = 0;
   for (const inc of incomes) {
     if (!inc.isActive) continue;
-    if (inc.frequency === 'hourly') {
-      const cadence = inc.hourlyPayCadence ?? 'biweekly';
-      count += cadence === 'weekly' ? 52 : cadence === 'biweekly' ? 26 : 12;
-    } else if (inc.frequency === 'daily') {
-      count += Math.min(7, Math.max(1, inc.daysPerWeek ?? 5)) * 52;
-    } else if (inc.frequency === 'weekly') {
-      count += 52;
-    } else if (inc.frequency === 'biweekly') {
-      count += 26;
-    } else if (inc.frequency === 'monthly') {
-      count += 12;
-    } else if (inc.frequency === 'custom') {
-      if (inc.customMode === 'monthDays') {
-        count += Math.max(1, inc.customMonthDays?.length ?? 1) * 12;
-      } else {
-        count += 365 / Math.max(1, inc.customIntervalDays ?? 30);
-      }
-    }
+    count += getIncomePaychecksPerYear(inc);
   }
   return count;
 }
 
 export function getAnnualSavingsAmount(
   goal: SavingsGoal,
-  totalAnnualIncome: number,
+  totalAnnualNetIncome: number,
   annualPaycheckCount: number
 ): number {
-  if (!goal.isActive) return 0;
-  if (goal.contributionMode === 'manual') {
-    return Math.max(0, goal.manualMonthlyAmount) * 12;
-  }
+  if (!goal.isActive || !goal.autoEnabled) return 0;
   if (goal.contributionMethod === 'percentage') {
     const pct = Math.min(100, Math.max(0, goal.percentageValue)) / 100;
-    return totalAnnualIncome * pct;
+    return totalAnnualNetIncome * pct;
   }
   const fixed = Math.max(0, goal.fixedAmount);
   switch (goal.fixedCadence) {
@@ -182,19 +189,28 @@ export function getAnnualSavingsAmount(
 
 export function getPeriodSavingsAmount(
   goal: SavingsGoal,
-  totalAnnualIncome: number,
+  totalAnnualNetIncome: number,
   annualPaycheckCount: number,
   period: BalancePeriod
 ): number {
-  const annual = getAnnualSavingsAmount(goal, totalAnnualIncome, annualPaycheckCount);
+  const annual = getAnnualSavingsAmount(goal, totalAnnualNetIncome, annualPaycheckCount);
   return roundCurrency(annual / PERIOD_DIVISOR_FROM_ANNUAL[period]);
 }
 
 export function calculatePeriodSummary(state: FinanceState): PeriodSummary {
   const period = state.selectedPeriod;
-  const totalAnnualIncome = state.incomes.reduce((sum, inc) => sum + getAnnualIncomeAmount(inc), 0);
+  const totalAnnualNetIncome = state.incomes.reduce(
+    (sum, inc) => sum + getAnnualIncomeAmount(inc),
+    0
+  );
   const annualPaychecks = getAnnualPaycheckCount(state.incomes);
 
+  const totalGrossIncome = roundCurrency(
+    state.incomes.reduce((sum, inc) => sum + getPeriodGrossIncomeAmount(inc, period), 0)
+  );
+  const totalTaxes = roundCurrency(
+    state.incomes.reduce((sum, inc) => sum + getPeriodTaxAmount(inc, period), 0)
+  );
   const totalIncome = roundCurrency(
     state.incomes.reduce((sum, inc) => sum + getPeriodIncomeAmount(inc, period), 0)
   );
@@ -214,11 +230,11 @@ export function calculatePeriodSummary(state: FinanceState): PeriodSummary {
   const totalExpenses = roundCurrency(fixedExpenses + variableExpenses);
 
   const savingsBreakdown = state.savingsGoals
-    .filter((g) => g.isActive)
+    .filter((g) => g.isActive && g.autoEnabled)
     .map((g) => ({
       goalId: g.id,
       name: g.name,
-      periodAmount: getPeriodSavingsAmount(g, totalAnnualIncome, annualPaychecks, period),
+      periodAmount: getPeriodSavingsAmount(g, totalAnnualNetIncome, annualPaychecks, period),
     }));
 
   const totalSavings = roundCurrency(
@@ -229,6 +245,8 @@ export function calculatePeriodSummary(state: FinanceState): PeriodSummary {
 
   return {
     period,
+    totalGrossIncome,
+    totalTaxes,
     totalIncome,
     totalExpenses,
     fixedExpenses,
@@ -293,9 +311,9 @@ function getMonthDayOccurrences(
   monthDays: number[]
 ): string[] {
   const results: string[] = [];
-  const uniqueDays = Array.from(new Set(monthDays.map((d) => Math.min(31, Math.max(1, Math.round(d)))))).sort(
-    (a, b) => a - b
-  );
+  const uniqueDays = Array.from(
+    new Set(monthDays.map((d) => Math.min(31, Math.max(1, Math.round(d)))))
+  ).sort((a, b) => a - b);
   let cursor = new Date(startDate.getFullYear(), startDate.getMonth(), 1);
   const endMonth = new Date(endDate.getFullYear(), endDate.getMonth(), 1);
 
@@ -331,7 +349,6 @@ function getIntervalOccurrences(
     anchor = addDays(anchor, diff);
   }
 
-  // Align anchor backwards or forwards close to startDate
   const diffDays = Math.floor((startDate.getTime() - anchor.getTime()) / (1000 * 60 * 60 * 24));
   let current = anchor;
   if (diffDays > 0) {
@@ -361,12 +378,15 @@ function getIncomeOccurrences(
   income: IncomeSource,
   startDate: Date,
   endDate: Date
-): { date: string; amount: number }[] {
+): { date: string; amount: number; gross: number; tax: number }[] {
   if (!income.isActive) return [];
+
+  const gross = getIncomePaycheckGross(income);
+  const tax = getIncomePaycheckTax(income);
+  const net = getIncomePaycheckAmount(income);
 
   if (income.frequency === 'hourly') {
     const cadence = income.hourlyPayCadence ?? 'biweekly';
-    const paycheckAmt = getIncomePaycheckAmount(income);
     let dates: string[] = [];
     if (cadence === 'weekly') {
       dates = getIntervalOccurrences(startDate, endDate, 7, income.anchorDate, income.dayOfWeek ?? 5);
@@ -375,13 +395,12 @@ function getIncomeOccurrences(
     } else {
       dates = getMonthDayOccurrences(startDate, endDate, [income.dayOfMonth ?? 1]);
     }
-    return dates.map((date) => ({ date, amount: paycheckAmt }));
+    return dates.map((date) => ({ date, amount: net, gross, tax }));
   }
 
-  const amt = roundCurrency(Math.max(0, income.amount));
   if (income.frequency === 'daily') {
     const daysPerWeek = Math.min(7, Math.max(1, income.daysPerWeek ?? 5));
-    const results: { date: string; amount: number }[] = [];
+    const results: { date: string; amount: number; gross: number; tax: number }[] = [];
     let cur = new Date(startDate.getTime());
     while (cur <= endDate) {
       const dow = cur.getDay();
@@ -390,7 +409,7 @@ function getIncomeOccurrences(
         (daysPerWeek === 6 && dow !== 0) ||
         (daysPerWeek <= 5 && dow >= 1 && dow <= daysPerWeek);
       if (include) {
-        results.push({ date: toISODate(cur), amount: amt });
+        results.push({ date: toISODate(cur), amount: net, gross, tax });
       }
       cur = addDays(cur, 1);
     }
@@ -399,27 +418,33 @@ function getIncomeOccurrences(
 
   if (income.frequency === 'weekly') {
     return getIntervalOccurrences(startDate, endDate, 7, income.anchorDate, income.dayOfWeek ?? 5).map(
-      (date) => ({ date, amount: amt })
+      (date) => ({ date, amount: net, gross, tax })
     );
   }
 
   if (income.frequency === 'biweekly') {
     return getIntervalOccurrences(startDate, endDate, 14, income.anchorDate, income.dayOfWeek ?? 5).map(
-      (date) => ({ date, amount: amt })
+      (date) => ({ date, amount: net, gross, tax })
     );
   }
 
   if (income.frequency === 'monthly') {
     return getMonthDayOccurrences(startDate, endDate, [income.dayOfMonth ?? 1]).map((date) => ({
       date,
-      amount: amt,
+      amount: net,
+      gross,
+      tax,
     }));
   }
 
-  // custom
   if (income.customMode === 'monthDays') {
     const days = income.customMonthDays && income.customMonthDays.length > 0 ? income.customMonthDays : [1, 15];
-    return getMonthDayOccurrences(startDate, endDate, days).map((date) => ({ date, amount: amt }));
+    return getMonthDayOccurrences(startDate, endDate, days).map((date) => ({
+      date,
+      amount: net,
+      gross,
+      tax,
+    }));
   }
 
   return getIntervalOccurrences(
@@ -427,7 +452,7 @@ function getIncomeOccurrences(
     endDate,
     income.customIntervalDays ?? 30,
     income.anchorDate
-  ).map((date) => ({ date, amount: amt }));
+  ).map((date) => ({ date, amount: net, gross, tax }));
 }
 
 function getExpenseOccurrences(
@@ -468,7 +493,6 @@ function getExpenseOccurrences(
     return results;
   }
 
-  // custom
   return getIntervalOccurrences(
     startDate,
     endDate,
@@ -502,18 +526,24 @@ export function calculateCashFlow(state: FinanceState): CashFlowResult {
   const { startDate, endDate } = getHorizonRange(state.cashFlowHorizon);
   const rawEvents: Omit<CashFlowEvent, 'runningBalance' | 'isNegativeBalance'>[] = [];
 
-  // 1. Income events
+  // 1. Income events (net take-home after tax)
   const incomeEventsInRange: { date: string; amount: number; sourceName: string }[] = [];
   for (const inc of state.incomes) {
     const occurrences = getIncomeOccurrences(inc, startDate, endDate);
     for (const occ of occurrences) {
       if (occ.amount <= 0) continue;
       incomeEventsInRange.push({ date: occ.date, amount: occ.amount, sourceName: inc.name });
+      const taxNote =
+        occ.tax > 0
+          ? `Net pay (${formatCurrency(occ.gross)} − ${formatCurrency(occ.tax)} tax)`
+          : inc.frequency === 'hourly'
+          ? 'Hourly paycheck'
+          : 'Income';
       rawEvents.push({
         id: `cf-inc-${inc.id}-${occ.date}-${rawEvents.length}`,
         date: occ.date,
         description: inc.name,
-        subtitle: inc.frequency === 'hourly' ? 'Hourly paycheck' : 'Income',
+        subtitle: taxNote,
         type: 'income',
         amount: roundCurrency(occ.amount),
         sourceId: inc.id,
@@ -538,30 +568,10 @@ export function calculateCashFlow(state: FinanceState): CashFlowResult {
     }
   }
 
-  // 3. Savings contribution events
+  // 3. Automated savings contributions (only goals with autoEnabled === true)
   for (const goal of state.savingsGoals) {
-    if (!goal.isActive) continue;
+    if (!goal.isActive || !goal.autoEnabled) continue;
 
-    if (goal.contributionMode === 'manual') {
-      const amt = roundCurrency(Math.max(0, goal.manualMonthlyAmount));
-      if (amt > 0) {
-        const dates = getMonthDayOccurrences(startDate, endDate, [goal.transferDayOfMonth || 25]);
-        for (const date of dates) {
-          rawEvents.push({
-            id: `cf-sav-${goal.id}-${date}-${rawEvents.length}`,
-            date,
-            description: `${goal.name} (Savings)`,
-            subtitle: 'Manual contribution',
-            type: 'savings',
-            amount: -amt,
-            sourceId: goal.id,
-          });
-        }
-      }
-      continue;
-    }
-
-    // Automatic mode
     if (goal.contributionMethod === 'percentage') {
       const pct = Math.min(100, Math.max(0, goal.percentageValue)) / 100;
       if (pct > 0) {
@@ -588,7 +598,7 @@ export function calculateCashFlow(state: FinanceState): CashFlowResult {
             id: `cf-sav-${goal.id}-${incEv.date}-${rawEvents.length}`,
             date: incEv.date,
             description: `${goal.name} (Savings)`,
-            subtitle: `Auto per paycheck`,
+            subtitle: 'Auto per paycheck',
             type: 'savings',
             amount: -amt,
             sourceId: goal.id,
@@ -618,7 +628,6 @@ export function calculateCashFlow(state: FinanceState): CashFlowResult {
     }
   }
 
-  // Sort chronologically; on the same day, income lands before expenses/savings
   const typePriority: Record<CashFlowEvent['type'], number> = {
     income: 0,
     expense: 1,
