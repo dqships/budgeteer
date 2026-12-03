@@ -1,50 +1,153 @@
 import { createSampleFinanceState } from '../data/sampleData';
-import { FinanceState, IncomeSource, SavingsGoal } from '../types/finance';
+import {
+  AssetAccount,
+  FinanceState,
+  IncomeSource,
+  PaycheckTaxConfig,
+} from '../types/finance';
 
 const STORAGE_KEY = 'clearflow_finance_state_v1';
 const IDB_NAME = 'clearflow_db';
 const IDB_STORE = 'state_store';
 const IDB_KEY = 'primary_state';
 
-function migrateFinanceState(raw: unknown): FinanceState | null {
+function todayIso(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+interface LegacySavingsGoal {
+  id: string;
+  name: string;
+  targetAmount?: number;
+  currentSaved?: number;
+  targetDate?: string;
+  autoEnabled?: boolean;
+  contributionMode?: string;
+  contributionMethod?: 'percentage' | 'fixed';
+  percentageValue?: number;
+  fixedAmount?: number;
+  fixedCadence?: 'per_paycheck' | 'weekly' | 'biweekly' | 'monthly';
+  manualMonthlyAmount?: number;
+  transferDayOfMonth?: number;
+  transactions?: {
+    id: string;
+    date: string;
+    type: 'deposit' | 'withdrawal';
+    amount: number;
+    note?: string;
+  }[];
+  isActive?: boolean;
+}
+
+export function migrateFinanceState(raw: unknown): FinanceState | null {
   if (!raw || typeof raw !== 'object') return null;
-  const obj = raw as Partial<FinanceState>;
+  const obj = raw as Partial<FinanceState> & { savingsGoals?: LegacySavingsGoal[] };
   if (
     typeof obj.startingBalance !== 'number' ||
     !Array.isArray(obj.incomes) ||
-    !Array.isArray(obj.expenses) ||
-    !Array.isArray(obj.savingsGoals)
+    !Array.isArray(obj.expenses)
   ) {
     return null;
   }
 
-  const incomes: IncomeSource[] = obj.incomes.map((inc) => ({
-    ...inc,
-    taxState: inc.taxState ?? '',
-    taxPerPaycheck: typeof inc.taxPerPaycheck === 'number' ? inc.taxPerPaycheck : 0,
-  }));
-
-  const savingsGoals: SavingsGoal[] = obj.savingsGoals.map((goal) => {
-    const legacy = goal as unknown as { contributionMode?: string; autoEnabled?: boolean };
-    const autoEnabled =
-      typeof legacy.autoEnabled === 'boolean'
-        ? legacy.autoEnabled
-        : legacy.contributionMode !== 'manual';
+  // Migrate incomes cleanly (preserving any legacy manual taxPerPaycheck as an override if set!)
+  const incomes: IncomeSource[] = obj.incomes.map((inc) => {
+    let taxConfig: PaycheckTaxConfig | undefined = inc.taxConfig;
+    if (!taxConfig && (inc.taxState || (inc.taxPerPaycheck && inc.taxPerPaycheck > 0))) {
+      const legacyTax = Math.max(0, inc.taxPerPaycheck ?? 0);
+      taxConfig = {
+        enabled: legacyTax > 0 || Boolean(inc.taxState),
+        taxYear: 2026,
+        stateCode: inc.taxState ?? '',
+        filingStatus: 'single',
+        overrides:
+          legacyTax > 0
+            ? {
+                // Preserve exact user-entered tax amount without silently altering their numbers
+                federal: legacyTax,
+                socialSecurity: 0,
+                medicare: 0,
+                state: 0,
+                statePayroll: 0,
+                local: 0,
+              }
+            : undefined,
+      };
+    }
 
     return {
-      ...goal,
-      autoEnabled,
-      transactions: Array.isArray(goal.transactions) ? goal.transactions : [],
+      ...inc,
+      taxConfig,
+      deductions: Array.isArray(inc.deductions) ? inc.deductions : [],
+      bonuses: Array.isArray(inc.bonuses) ? inc.bonuses : [],
     };
   });
 
+  // Migrate legacy savingsGoals -> assets (keeping existing user data intact)
+  let assets: AssetAccount[] = [];
+  if (Array.isArray(obj.assets)) {
+    assets = obj.assets.map((a) => ({
+      ...a,
+      type: a.type ?? 'savings',
+      balance: typeof a.balance === 'number' ? a.balance : 0,
+      balanceDate: a.balanceDate || todayIso(),
+      autoContributionEnabled: Boolean(a.autoContributionEnabled),
+      contributionMethod: a.contributionMethod ?? 'percentage',
+      percentageValue: a.percentageValue ?? 0,
+      fixedAmount: a.fixedAmount ?? 0,
+      fixedCadence: a.fixedCadence ?? 'per_paycheck',
+      transferDayOfMonth: a.transferDayOfMonth ?? 25,
+      transactions: Array.isArray(a.transactions) ? a.transactions : [],
+      isActive: a.isActive ?? true,
+    }));
+  } else if (Array.isArray(obj.savingsGoals)) {
+    assets = obj.savingsGoals.map((goal) => {
+      const wasAuto =
+        typeof goal.autoEnabled === 'boolean'
+          ? goal.autoEnabled
+          : goal.contributionMode !== 'manual';
+      const method = goal.contributionMethod ?? 'percentage';
+      const pct = goal.percentageValue ?? 0;
+      const fixedAmt =
+        goal.contributionMode === 'manual' && typeof goal.manualMonthlyAmount === 'number'
+          ? goal.manualMonthlyAmount
+          : goal.fixedAmount ?? 0;
+
+      return {
+        id: goal.id,
+        name: goal.name,
+        type: 'savings',
+        balance: typeof goal.currentSaved === 'number' ? goal.currentSaved : 0,
+        balanceDate: todayIso(),
+        targetAmount: goal.targetAmount,
+        targetDate: goal.targetDate || '',
+        autoContributionEnabled: wasAuto,
+        contributionMethod: method,
+        percentageValue: pct,
+        fixedAmount: fixedAmt,
+        fixedCadence: goal.fixedCadence ?? 'per_paycheck',
+        transferDayOfMonth: goal.transferDayOfMonth ?? 25,
+        transactions: Array.isArray(goal.transactions) ? goal.transactions : [],
+        isActive: goal.isActive ?? true,
+      };
+    });
+  }
+
   return {
+    schemaVersion: 2,
     startingBalance: obj.startingBalance,
     selectedPeriod: obj.selectedPeriod ?? 'monthly',
     cashFlowHorizon: obj.cashFlowHorizon ?? 'this_month',
     incomes,
     expenses: obj.expenses,
-    savingsGoals,
+    assets,
+    dismissedDuplicateYieldIncomeIds: Array.isArray(obj.dismissedDuplicateYieldIncomeIds)
+      ? obj.dismissedDuplicateYieldIncomeIds
+      : [],
     updatedAt: obj.updatedAt ?? new Date().toISOString(),
   };
 }
@@ -105,6 +208,7 @@ export async function loadFromIndexedDB(): Promise<FinanceState | null> {
 export async function persistFinanceState(state: FinanceState): Promise<void> {
   const payload: FinanceState = {
     ...state,
+    schemaVersion: 2,
     updatedAt: new Date().toISOString(),
   };
 

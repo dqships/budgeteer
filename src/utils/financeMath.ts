@@ -1,16 +1,25 @@
 import {
+  AssetAccount,
   BalancePeriod,
+  BonusItem,
   CashFlowEvent,
   CashFlowHorizon,
   CashFlowResult,
+  DerivedYieldEntry,
   ExpenseItem,
   FinanceState,
   IncomeSource,
+  PaycheckBreakdown,
+  PaycheckTaxConfig,
   PeriodSummary,
-  SavingsGoal,
 } from '../types/finance';
+import {
+  calculateBonusNetAmount,
+  calculatePaycheckBreakdown,
+  getDeductionPerPaycheckAmount,
+} from './taxEngine';
 
-const PERIOD_DIVISOR_FROM_ANNUAL: Record<BalancePeriod, number> = {
+export const PERIOD_DIVISOR_FROM_ANNUAL: Record<BalancePeriod, number> = {
   weekly: 52,
   biweekly: 26,
   monthly: 12,
@@ -33,11 +42,30 @@ export const HORIZON_LABELS: Record<CashFlowHorizon, string> = {
   next_90: 'Next 90 Days',
 };
 
+export const COMPOUNDING_PERIODS_PER_YEAR: Record<
+  'daily' | 'monthly' | 'quarterly' | 'annually',
+  number
+> = {
+  daily: 365,
+  monthly: 12,
+  quarterly: 4,
+  annually: 1,
+};
+
+export const PAYOUT_PERIODS_PER_YEAR: Record<'monthly' | 'quarterly' | 'annually', number> = {
+  monthly: 12,
+  quarterly: 4,
+  annually: 1,
+};
+
 export function roundCurrency(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
-export function formatCurrency(value: number, options?: { signed?: boolean; decimals?: number }): string {
+export function formatCurrency(
+  value: number,
+  options?: { signed?: boolean; decimals?: number }
+): string {
   const signed = options?.signed ?? false;
   const decimals = options?.decimals ?? (Math.abs(value % 1) < 0.005 ? 0 : 2);
   const abs = Math.abs(value);
@@ -52,6 +80,31 @@ export function formatCurrency(value: number, options?: { signed?: boolean; deci
     return `+$${formatted}`;
   }
   return `$${formatted}`;
+}
+
+export function getEffectiveTaxConfig(income: IncomeSource): PaycheckTaxConfig | undefined {
+  if (income.taxConfig) return income.taxConfig;
+  if (income.taxState || (income.taxPerPaycheck && income.taxPerPaycheck > 0)) {
+    const legacyTax = Math.max(0, income.taxPerPaycheck ?? 0);
+    return {
+      enabled: legacyTax > 0 || Boolean(income.taxState),
+      taxYear: 2026,
+      stateCode: income.taxState ?? '',
+      filingStatus: 'single',
+      overrides:
+        legacyTax > 0
+          ? {
+              federal: legacyTax,
+              socialSecurity: 0,
+              medicare: 0,
+              state: 0,
+              statePayroll: 0,
+              local: 0,
+            }
+          : undefined,
+    };
+  }
+  return undefined;
 }
 
 export function getIncomePaychecksPerYear(income: IncomeSource): number {
@@ -91,29 +144,113 @@ export function getIncomePaycheckGross(income: IncomeSource): number {
   return roundCurrency(Math.max(0, income.amount));
 }
 
-export function getIncomePaycheckTax(income: IncomeSource): number {
-  const gross = getIncomePaycheckGross(income);
-  const tax = Math.max(0, income.taxPerPaycheck ?? 0);
-  return roundCurrency(Math.min(gross, tax));
+export function getIncomePaycheckBreakdown(
+  income: IncomeSource,
+  asOfDateIso?: string
+): PaycheckBreakdown {
+  const grossPaycheck = getIncomePaycheckGross(income);
+  const paychecksPerYear = getIncomePaychecksPerYear(income);
+  return calculatePaycheckBreakdown({
+    grossPaycheck,
+    paychecksPerYear,
+    taxConfig: getEffectiveTaxConfig(income),
+    deductions: income.deductions,
+    asOfDateIso,
+  });
 }
 
-export function getIncomePaycheckAmount(income: IncomeSource): number {
-  return roundCurrency(Math.max(0, getIncomePaycheckGross(income) - getIncomePaycheckTax(income)));
+export function getIncomePaycheckTax(income: IncomeSource, asOfDateIso?: string): number {
+  return getIncomePaycheckBreakdown(income, asOfDateIso).taxes.total;
+}
+
+export function getIncomePaycheckDeductionsTotal(
+  income: IncomeSource,
+  asOfDateIso?: string
+): number {
+  const gross = getIncomePaycheckGross(income);
+  const paychecksPerYear = getIncomePaychecksPerYear(income);
+  return roundCurrency(
+    (income.deductions ?? []).reduce(
+      (sum, d) => sum + getDeductionPerPaycheckAmount(d, gross, paychecksPerYear, asOfDateIso),
+      0
+    )
+  );
+}
+
+export function getIncomePaycheckAmount(income: IncomeSource, asOfDateIso?: string): number {
+  return getIncomePaycheckBreakdown(income, asOfDateIso).finalNetPay;
+}
+
+export function getBonusOccurrencesPerYear(bonus: BonusItem): number {
+  if (!bonus.isActive || bonus.kind !== 'recurring') return 0;
+  switch (bonus.recurringFrequency) {
+    case 'monthly':
+      return 12;
+    case 'quarterly':
+      return 4;
+    case 'annually':
+    default:
+      return 1;
+  }
+}
+
+export function getIncomeRecurringBonusTotals(income: IncomeSource): {
+  annualGross: number;
+  annualTax: number;
+  annualNet: number;
+} {
+  if (!income.isActive || !income.bonuses || income.bonuses.length === 0) {
+    return { annualGross: 0, annualTax: 0, annualNet: 0 };
+  }
+  const annualBaseWages = getIncomePaycheckGross(income) * getIncomePaychecksPerYear(income);
+  const taxConfig = getEffectiveTaxConfig(income);
+  let annualGross = 0;
+  let annualTax = 0;
+  let annualNet = 0;
+
+  for (const bonus of income.bonuses) {
+    // CRITICAL: Never assume a one_time bonus repeats in recurring period calculations
+    if (!bonus.isActive || bonus.kind !== 'recurring') continue;
+    const freqCount = getBonusOccurrencesPerYear(bonus);
+    const calc = calculateBonusNetAmount({ bonus, annualBaseWages, taxConfig });
+    annualGross += calc.gross * freqCount;
+    annualTax += calc.tax * freqCount;
+    annualNet += calc.net * freqCount;
+  }
+  return {
+    annualGross: roundCurrency(annualGross),
+    annualTax: roundCurrency(annualTax),
+    annualNet: roundCurrency(annualNet),
+  };
 }
 
 export function getAnnualGrossIncomeAmount(income: IncomeSource): number {
   if (!income.isActive) return 0;
-  return getIncomePaycheckGross(income) * getIncomePaychecksPerYear(income);
+  const base = getIncomePaycheckGross(income) * getIncomePaychecksPerYear(income);
+  const bonus = getIncomeRecurringBonusTotals(income).annualGross;
+  return base + bonus;
 }
 
 export function getAnnualTaxAmount(income: IncomeSource): number {
   if (!income.isActive) return 0;
-  return getIncomePaycheckTax(income) * getIncomePaychecksPerYear(income);
+  const base = getIncomePaycheckTax(income) * getIncomePaychecksPerYear(income);
+  const bonus = getIncomeRecurringBonusTotals(income).annualTax;
+  return base + bonus;
+}
+
+export function getAnnualDeductionsAmount(income: IncomeSource): number {
+  if (!income.isActive) return 0;
+  return getIncomePaycheckDeductionsTotal(income) * getIncomePaychecksPerYear(income);
+}
+
+export function getAnnualPaycheckNetOnly(income: IncomeSource): number {
+  if (!income.isActive) return 0;
+  return getIncomePaycheckAmount(income) * getIncomePaychecksPerYear(income);
 }
 
 export function getAnnualIncomeAmount(income: IncomeSource): number {
   if (!income.isActive) return 0;
-  return Math.max(0, getAnnualGrossIncomeAmount(income) - getAnnualTaxAmount(income));
+  return getAnnualPaycheckNetOnly(income) + getIncomeRecurringBonusTotals(income).annualNet;
 }
 
 export function getPeriodGrossIncomeAmount(income: IncomeSource, period: BalancePeriod): number {
@@ -162,18 +299,94 @@ export function getAnnualPaycheckCount(incomes: IncomeSource[]): number {
   return count;
 }
 
-export function getAnnualSavingsAmount(
-  goal: SavingsGoal,
-  totalAnnualNetIncome: number,
+/**
+ * Computes annual & per-payout yield for an AssetAccount, cleanly distinguishing APY vs APR
+ * and compounding frequency, without ever mutating the asset's recorded balance.
+ */
+export function calculateAssetYieldMetrics(
+  asset: AssetAccount,
+  selectedPeriod: BalancePeriod = 'monthly'
+): {
+  effectiveApyPercent: number;
+  payoutPeriodicRate: number;
+  perPayoutAmount: number;
+  annualYieldAmount: number;
+  periodYieldAmount: number;
+} {
+  const yc = asset.yieldConfig;
+  if (!asset.isActive || !yc?.enabled || !(yc.annualRatePercent > 0) || !(asset.balance > 0)) {
+    return {
+      effectiveApyPercent: 0,
+      payoutPeriodicRate: 0,
+      perPayoutAmount: 0,
+      annualYieldAmount: 0,
+      periodYieldAmount: 0,
+    };
+  }
+
+  const r = Math.max(0, yc.annualRatePercent) / 100;
+  const n = COMPOUNDING_PERIODS_PER_YEAR[yc.compounding] ?? 12;
+  const m = PAYOUT_PERIODS_PER_YEAR[yc.payoutFrequency] ?? 12;
+
+  const effectiveApy = yc.rateType === 'apy' ? r : Math.pow(1 + r / n, n) - 1;
+  const payoutPeriodicRate = Math.pow(1 + effectiveApy, 1 / m) - 1;
+  const perPayoutAmount = roundCurrency(asset.balance * payoutPeriodicRate);
+
+  const annualYieldAmount =
+    yc.payoutMode === 'stays_in_account'
+      ? roundCurrency(asset.balance * effectiveApy)
+      : roundCurrency(perPayoutAmount * m);
+
+  const periodYieldAmount = roundCurrency(
+    annualYieldAmount / PERIOD_DIVISOR_FROM_ANNUAL[selectedPeriod]
+  );
+
+  return {
+    effectiveApyPercent: roundCurrency(effectiveApy * 10000) / 100, // 2-decimal % e.g. 5.12
+    payoutPeriodicRate,
+    perPayoutAmount,
+    annualYieldAmount,
+    periodYieldAmount,
+  };
+}
+
+export function deriveYieldEntries(
+  assets: AssetAccount[],
+  selectedPeriod: BalancePeriod
+): DerivedYieldEntry[] {
+  const entries: DerivedYieldEntry[] = [];
+  for (const asset of assets) {
+    if (!asset.isActive || !asset.yieldConfig?.enabled) continue;
+    const metrics = calculateAssetYieldMetrics(asset, selectedPeriod);
+    if (metrics.annualYieldAmount <= 0 && asset.balance <= 0) continue;
+    entries.push({
+      id: `yield-${asset.id}`,
+      assetId: asset.id,
+      assetName: asset.name,
+      assetType: asset.type,
+      payoutMode: asset.yieldConfig.payoutMode,
+      effectiveApyPercent: metrics.effectiveApyPercent,
+      annualYieldAmount: metrics.annualYieldAmount,
+      periodYieldAmount: metrics.periodYieldAmount,
+      payoutFrequency: asset.yieldConfig.payoutFrequency,
+      payoutDayOfMonth: Math.min(31, Math.max(1, asset.yieldConfig.payoutDayOfMonth ?? 28)),
+    });
+  }
+  return entries;
+}
+
+export function getAnnualTakeHomeAssetTransferAmount(
+  asset: AssetAccount,
+  totalAnnualPaycheckNet: number,
   annualPaycheckCount: number
 ): number {
-  if (!goal.isActive || !goal.autoEnabled) return 0;
-  if (goal.contributionMethod === 'percentage') {
-    const pct = Math.min(100, Math.max(0, goal.percentageValue)) / 100;
-    return totalAnnualNetIncome * pct;
+  if (!asset.isActive || !asset.autoContributionEnabled) return 0;
+  if (asset.contributionMethod === 'percentage') {
+    const pct = Math.min(100, Math.max(0, asset.percentageValue)) / 100;
+    return totalAnnualPaycheckNet * pct;
   }
-  const fixed = Math.max(0, goal.fixedAmount);
-  switch (goal.fixedCadence) {
+  const fixed = Math.max(0, asset.fixedAmount);
+  switch (asset.fixedCadence) {
     case 'per_paycheck':
       return fixed * Math.max(0, annualPaycheckCount);
     case 'weekly':
@@ -187,20 +400,70 @@ export function getAnnualSavingsAmount(
   }
 }
 
-export function getPeriodSavingsAmount(
-  goal: SavingsGoal,
-  totalAnnualNetIncome: number,
+export function getPeriodTakeHomeAssetTransferAmount(
+  asset: AssetAccount,
+  totalAnnualPaycheckNet: number,
   annualPaycheckCount: number,
   period: BalancePeriod
 ): number {
-  const annual = getAnnualSavingsAmount(goal, totalAnnualNetIncome, annualPaycheckCount);
+  const annual = getAnnualTakeHomeAssetTransferAmount(
+    asset,
+    totalAnnualPaycheckNet,
+    annualPaycheckCount
+  );
   return roundCurrency(annual / PERIOD_DIVISOR_FROM_ANNUAL[period]);
+}
+
+export function getAssetLinkedPayrollStats(
+  assetId: string,
+  incomes: IncomeSource[],
+  period: BalancePeriod
+): {
+  periodEmployeePayroll: number;
+  periodEmployerMatch: number;
+  linkedSourceNames: string[];
+} {
+  let annualEmployee = 0;
+  let annualMatch = 0;
+  const linkedSourceNames: string[] = [];
+
+  for (const inc of incomes) {
+    if (!inc.isActive) continue;
+    const paychecksPerYear = getIncomePaychecksPerYear(inc);
+    const breakdown = getIncomePaycheckBreakdown(inc);
+    let matchedThisIncome = false;
+
+    for (const credit of breakdown.payrollAssetCredits) {
+      if (credit.assetId === assetId) {
+        annualEmployee += credit.amount * paychecksPerYear;
+        matchedThisIncome = true;
+      }
+    }
+    for (const match of breakdown.employerMatchCredits) {
+      if (match.assetId === assetId) {
+        annualMatch += match.amount * paychecksPerYear;
+        matchedThisIncome = true;
+      }
+    }
+    if (matchedThisIncome) {
+      linkedSourceNames.push(inc.name);
+    }
+  }
+
+  const divisor = PERIOD_DIVISOR_FROM_ANNUAL[period];
+  return {
+    periodEmployeePayroll: roundCurrency(annualEmployee / divisor),
+    periodEmployerMatch: roundCurrency(annualMatch / divisor),
+    linkedSourceNames,
+  };
 }
 
 export function calculatePeriodSummary(state: FinanceState): PeriodSummary {
   const period = state.selectedPeriod;
-  const totalAnnualNetIncome = state.incomes.reduce(
-    (sum, inc) => sum + getAnnualIncomeAmount(inc),
+  const divisor = PERIOD_DIVISOR_FROM_ANNUAL[period];
+
+  const totalAnnualPaycheckNet = state.incomes.reduce(
+    (sum, inc) => sum + getAnnualPaycheckNetOnly(inc),
     0
   );
   const annualPaychecks = getAnnualPaycheckCount(state.incomes);
@@ -211,50 +474,169 @@ export function calculatePeriodSummary(state: FinanceState): PeriodSummary {
   const totalTaxes = roundCurrency(
     state.incomes.reduce((sum, inc) => sum + getPeriodTaxAmount(inc, period), 0)
   );
-  const totalIncome = roundCurrency(
+  const totalPayrollDeductions = roundCurrency(
+    state.incomes.reduce((sum, inc) => sum + getAnnualDeductionsAmount(inc), 0) / divisor
+  );
+  const totalNetPayIncome = roundCurrency(
     state.incomes.reduce((sum, inc) => sum + getPeriodIncomeAmount(inc, period), 0)
   );
 
+  // Derived yields from Assets (never mutating balances; 'stays_in_account' excluded from income)
+  const derivedYields = deriveYieldEntries(state.assets, period);
+  const totalPaidOutYield = roundCurrency(
+    derivedYields
+      .filter((y) => y.payoutMode === 'paid_out')
+      .reduce((sum, y) => sum + y.periodYieldAmount, 0)
+  );
+  const totalReinvestedYield = roundCurrency(
+    derivedYields
+      .filter((y) => y.payoutMode === 'stays_in_account')
+      .reduce((sum, y) => sum + y.periodYieldAmount, 0)
+  );
+
+  const totalIncome = roundCurrency(totalNetPayIncome + totalPaidOutYield);
+
+  // Expenses
   const fixedExpenses = roundCurrency(
     state.expenses
       .filter((e) => e.kind === 'fixed')
       .reduce((sum, exp) => sum + getPeriodExpenseAmount(exp, period), 0)
   );
-
   const variableExpenses = roundCurrency(
     state.expenses
       .filter((e) => e.kind === 'variable')
       .reduce((sum, exp) => sum + getPeriodExpenseAmount(exp, period), 0)
   );
-
   const totalExpenses = roundCurrency(fixedExpenses + variableExpenses);
 
-  const savingsBreakdown = state.savingsGoals
-    .filter((g) => g.isActive && g.autoEnabled)
-    .map((g) => ({
-      goalId: g.id,
-      name: g.name,
-      periodAmount: getPeriodSavingsAmount(g, totalAnnualNetIncome, annualPaychecks, period),
-    }));
-
-  const totalSavings = roundCurrency(
-    savingsBreakdown.reduce((sum, item) => sum + item.periodAmount, 0)
+  // Take-home asset transfers (reduce cash flow / overall balance, increase asset; NOT spending)
+  const totalTakeHomeAssetTransfers = roundCurrency(
+    state.assets.reduce(
+      (sum, asset) =>
+        sum +
+        getPeriodTakeHomeAssetTransferAmount(
+          asset,
+          totalAnnualPaycheckNet,
+          annualPaychecks,
+          period
+        ),
+      0
+    )
   );
 
-  const overallBalance = roundCurrency(totalIncome - totalExpenses - totalSavings);
+  // Payroll-linked asset contributions & employer matches (reported separately; NEVER double-subtracted)
+  let annualPayrollAssetContributions = 0;
+  let annualEmployerMatches = 0;
+  for (const inc of state.incomes) {
+    if (!inc.isActive) continue;
+    const paychecksPerYear = getIncomePaychecksPerYear(inc);
+    const breakdown = getIncomePaycheckBreakdown(inc);
+    for (const credit of breakdown.payrollAssetCredits) {
+      annualPayrollAssetContributions += credit.amount * paychecksPerYear;
+    }
+    for (const match of breakdown.employerMatchCredits) {
+      annualEmployerMatches += match.amount * paychecksPerYear;
+    }
+  }
+  const totalPayrollAssetContributions = roundCurrency(annualPayrollAssetContributions / divisor);
+  const totalEmployerMatches = roundCurrency(annualEmployerMatches / divisor);
+
+  // Overall Balance: Recurring Income (Net Pay + Recurring Net Bonuses + Paid-Out Yield)
+  // minus Expenses minus Take-Home Asset Transfers
+  const overallBalance = roundCurrency(
+    totalIncome - totalExpenses - totalTakeHomeAssetTransfers
+  );
+
+  // Accessible vs Retirement Assets
+  const accessibleAssetsTotal = roundCurrency(
+    state.assets
+      .filter((a) => a.isActive && a.type !== 'retirement')
+      .reduce((sum, a) => sum + Math.max(0, a.balance), 0)
+  );
+  const retirementAssetsTotal = roundCurrency(
+    state.assets
+      .filter((a) => a.isActive && a.type === 'retirement')
+      .reduce((sum, a) => sum + Math.max(0, a.balance), 0)
+  );
+  const totalAssetsAll = roundCurrency(accessibleAssetsTotal + retirementAssetsTotal);
 
   return {
     period,
     totalGrossIncome,
     totalTaxes,
+    totalPayrollDeductions,
+    totalNetPayIncome,
+    totalPaidOutYield,
     totalIncome,
     totalExpenses,
     fixedExpenses,
     variableExpenses,
-    totalSavings,
+    totalTakeHomeAssetTransfers,
+    totalPayrollAssetContributions,
+    totalEmployerMatches,
+    totalReinvestedYield,
     overallBalance,
-    savingsBreakdown,
+    accessibleAssetsTotal,
+    retirementAssetsTotal,
+    totalAssetsAll,
+    derivedYields,
   };
+}
+
+export interface DuplicateYieldMatch {
+  income: IncomeSource;
+  asset: AssetAccount;
+  derivedYield: DerivedYieldEntry;
+  reason: string;
+}
+
+const YIELD_KEYWORDS = ['interest', 'dividend', 'yield', 'apy', 'hysa', 'savings return'];
+
+export function findPotentialDuplicateYieldIncomes(state: FinanceState): DuplicateYieldMatch[] {
+  const dismissed = new Set(state.dismissedDuplicateYieldIncomeIds ?? []);
+  const derivedYields = deriveYieldEntries(state.assets, 'annually');
+  const matches: DuplicateYieldMatch[] = [];
+
+  for (const dy of derivedYields) {
+    const asset = state.assets.find((a) => a.id === dy.assetId);
+    if (!asset) continue;
+    const assetNameLower = asset.name.toLowerCase();
+
+    for (const inc of state.incomes) {
+      if (!inc.isActive || dismissed.has(inc.id)) continue;
+      // Skip paychecks with active taxes or payroll deductions
+      const hasPayrollConfig =
+        Boolean(inc.taxConfig?.enabled) || (inc.deductions && inc.deductions.length > 0);
+      if (hasPayrollConfig) continue;
+
+      const incNameLower = inc.name.toLowerCase();
+      const incAnnual = getAnnualIncomeAmount(inc);
+      if (!(incAnnual > 0)) continue;
+
+      const mentionsKeyword = YIELD_KEYWORDS.some((kw) => incNameLower.includes(kw));
+      const mentionsAssetName =
+        assetNameLower.length >= 3 && incNameLower.includes(assetNameLower);
+      const diffRatio =
+        dy.annualYieldAmount > 0
+          ? Math.abs(incAnnual - dy.annualYieldAmount) / dy.annualYieldAmount
+          : 1;
+      const closeAmount = diffRatio <= 0.15 || Math.abs(incAnnual - dy.annualYieldAmount) <= 15;
+
+      if (mentionsAssetName || (mentionsKeyword && closeAmount) || mentionsKeyword) {
+        matches.push({
+          income: inc,
+          asset,
+          derivedYield: dy,
+          reason: mentionsAssetName
+            ? `"${inc.name}" references ${asset.name} while automatic yield is enabled`
+            : `"${inc.name}" looks like interest/yield that may duplicate ${asset.name}'s automatic yield`,
+        });
+        break;
+      }
+    }
+  }
+
+  return matches;
 }
 
 // Date Helpers (local timezone safe YYYY-MM-DD)
@@ -308,7 +690,8 @@ function daysInMonth(year: number, monthIndex: number): number {
 function getMonthDayOccurrences(
   startDate: Date,
   endDate: Date,
-  monthDays: number[]
+  monthDays: number[],
+  allowedMonths?: number[] // 1-12
 ): string[] {
   const results: string[] = [];
   const uniqueDays = Array.from(
@@ -320,12 +703,14 @@ function getMonthDayOccurrences(
   while (cursor <= endMonth) {
     const yr = cursor.getFullYear();
     const mo = cursor.getMonth();
-    const maxD = daysInMonth(yr, mo);
-    for (const day of uniqueDays) {
-      const clampedDay = Math.min(day, maxD);
-      const dt = new Date(yr, mo, clampedDay);
-      if (dt >= startDate && dt <= endDate) {
-        results.push(toISODate(dt));
+    if (!allowedMonths || allowedMonths.includes(mo + 1)) {
+      const maxD = daysInMonth(yr, mo);
+      for (const day of uniqueDays) {
+        const clampedDay = Math.min(day, maxD);
+        const dt = new Date(yr, mo, clampedDay);
+        if (dt >= startDate && dt <= endDate) {
+          results.push(toISODate(dt));
+        }
       }
     }
     cursor = new Date(yr, mo + 1, 1);
@@ -374,33 +759,23 @@ function getIntervalOccurrences(
   return results;
 }
 
-function getIncomeOccurrences(
-  income: IncomeSource,
-  startDate: Date,
-  endDate: Date
-): { date: string; amount: number; gross: number; tax: number }[] {
+function getIncomePayDates(income: IncomeSource, startDate: Date, endDate: Date): string[] {
   if (!income.isActive) return [];
-
-  const gross = getIncomePaycheckGross(income);
-  const tax = getIncomePaycheckTax(income);
-  const net = getIncomePaycheckAmount(income);
 
   if (income.frequency === 'hourly') {
     const cadence = income.hourlyPayCadence ?? 'biweekly';
-    let dates: string[] = [];
     if (cadence === 'weekly') {
-      dates = getIntervalOccurrences(startDate, endDate, 7, income.anchorDate, income.dayOfWeek ?? 5);
-    } else if (cadence === 'biweekly') {
-      dates = getIntervalOccurrences(startDate, endDate, 14, income.anchorDate, income.dayOfWeek ?? 5);
-    } else {
-      dates = getMonthDayOccurrences(startDate, endDate, [income.dayOfMonth ?? 1]);
+      return getIntervalOccurrences(startDate, endDate, 7, income.anchorDate, income.dayOfWeek ?? 5);
     }
-    return dates.map((date) => ({ date, amount: net, gross, tax }));
+    if (cadence === 'biweekly') {
+      return getIntervalOccurrences(startDate, endDate, 14, income.anchorDate, income.dayOfWeek ?? 5);
+    }
+    return getMonthDayOccurrences(startDate, endDate, [income.dayOfMonth ?? 1]);
   }
 
   if (income.frequency === 'daily') {
     const daysPerWeek = Math.min(7, Math.max(1, income.daysPerWeek ?? 5));
-    const results: { date: string; amount: number; gross: number; tax: number }[] = [];
+    const results: string[] = [];
     let cur = new Date(startDate.getTime());
     while (cur <= endDate) {
       const dow = cur.getDay();
@@ -409,7 +784,7 @@ function getIncomeOccurrences(
         (daysPerWeek === 6 && dow !== 0) ||
         (daysPerWeek <= 5 && dow >= 1 && dow <= daysPerWeek);
       if (include) {
-        results.push({ date: toISODate(cur), amount: net, gross, tax });
+        results.push(toISODate(cur));
       }
       cur = addDays(cur, 1);
     }
@@ -417,42 +792,59 @@ function getIncomeOccurrences(
   }
 
   if (income.frequency === 'weekly') {
-    return getIntervalOccurrences(startDate, endDate, 7, income.anchorDate, income.dayOfWeek ?? 5).map(
-      (date) => ({ date, amount: net, gross, tax })
-    );
+    return getIntervalOccurrences(startDate, endDate, 7, income.anchorDate, income.dayOfWeek ?? 5);
   }
-
   if (income.frequency === 'biweekly') {
-    return getIntervalOccurrences(startDate, endDate, 14, income.anchorDate, income.dayOfWeek ?? 5).map(
-      (date) => ({ date, amount: net, gross, tax })
-    );
+    return getIntervalOccurrences(startDate, endDate, 14, income.anchorDate, income.dayOfWeek ?? 5);
   }
-
   if (income.frequency === 'monthly') {
-    return getMonthDayOccurrences(startDate, endDate, [income.dayOfMonth ?? 1]).map((date) => ({
-      date,
-      amount: net,
-      gross,
-      tax,
-    }));
+    return getMonthDayOccurrences(startDate, endDate, [income.dayOfMonth ?? 1]);
   }
-
   if (income.customMode === 'monthDays') {
-    const days = income.customMonthDays && income.customMonthDays.length > 0 ? income.customMonthDays : [1, 15];
-    return getMonthDayOccurrences(startDate, endDate, days).map((date) => ({
-      date,
-      amount: net,
-      gross,
-      tax,
-    }));
+    const days =
+      income.customMonthDays && income.customMonthDays.length > 0 ? income.customMonthDays : [1, 15];
+    return getMonthDayOccurrences(startDate, endDate, days);
   }
-
   return getIntervalOccurrences(
     startDate,
     endDate,
     income.customIntervalDays ?? 30,
     income.anchorDate
-  ).map((date) => ({ date, amount: net, gross, tax }));
+  );
+}
+
+function getBonusOccurrences(bonus: BonusItem, startDate: Date, endDate: Date): string[] {
+  if (!bonus.isActive || !bonus.date) return [];
+  const anchor = parseISODate(bonus.date);
+
+  if (bonus.kind === 'one_time') {
+    if (anchor >= startDate && anchor <= endDate) {
+      return [toISODate(anchor)];
+    }
+    return [];
+  }
+
+  const stepMonths =
+    bonus.recurringFrequency === 'monthly' ? 1 : bonus.recurringFrequency === 'quarterly' ? 3 : 12;
+  const targetDay = anchor.getDate();
+  const results: string[] = [];
+  let stepIdx = 0;
+
+  // Step from anchor month forward so recurring bonuses start at anchor date
+  while (stepIdx < 240) {
+    const totalMonths = anchor.getFullYear() * 12 + anchor.getMonth() + stepIdx * stepMonths;
+    const yr = Math.floor(totalMonths / 12);
+    const mo = totalMonths % 12;
+    const clampedDay = Math.min(targetDay, daysInMonth(yr, mo));
+    const dt = new Date(yr, mo, clampedDay);
+    if (dt > endDate) break;
+    if (dt >= startDate && dt >= anchor) {
+      results.push(toISODate(dt));
+    }
+    stepIdx += 1;
+  }
+
+  return results;
 }
 
 function getExpenseOccurrences(
@@ -501,8 +893,30 @@ function getExpenseOccurrences(
   ).map((date) => ({ date, amount: amt }));
 }
 
-export function getHorizonRange(horizon: CashFlowHorizon): { startDate: Date; endDate: Date } {
-  const now = new Date();
+function getPaidOutYieldOccurrences(
+  asset: AssetAccount,
+  startDate: Date,
+  endDate: Date
+): string[] {
+  const yc = asset.yieldConfig;
+  if (!asset.isActive || !yc?.enabled || yc.payoutMode !== 'paid_out') return [];
+  const day = Math.min(31, Math.max(1, yc.payoutDayOfMonth ?? 28));
+
+  if (yc.payoutFrequency === 'monthly') {
+    return getMonthDayOccurrences(startDate, endDate, [day]);
+  }
+  if (yc.payoutFrequency === 'quarterly') {
+    return getMonthDayOccurrences(startDate, endDate, [day], [3, 6, 9, 12]);
+  }
+  const anchorMo = asset.balanceDate ? parseISODate(asset.balanceDate).getMonth() + 1 : 12;
+  return getMonthDayOccurrences(startDate, endDate, [day], [anchorMo]);
+}
+
+export function getHorizonRange(
+  horizon: CashFlowHorizon,
+  referenceDate?: Date
+): { startDate: Date; endDate: Date } {
+  const now = referenceDate ? new Date(referenceDate.getTime()) : new Date();
   now.setHours(0, 0, 0, 0);
 
   if (horizon === 'this_month') {
@@ -522,36 +936,100 @@ export function getHorizonRange(horizon: CashFlowHorizon): { startDate: Date; en
   };
 }
 
-export function calculateCashFlow(state: FinanceState): CashFlowResult {
-  const { startDate, endDate } = getHorizonRange(state.cashFlowHorizon);
+export function calculateCashFlow(
+  state: FinanceState,
+  referenceDate?: Date
+): CashFlowResult {
+  const { startDate, endDate } = getHorizonRange(state.cashFlowHorizon, referenceDate);
   const rawEvents: Omit<CashFlowEvent, 'runningBalance' | 'isNegativeBalance'>[] = [];
 
-  // 1. Income events (net take-home after tax)
-  const incomeEventsInRange: { date: string; amount: number; sourceName: string }[] = [];
+  // 1. Paycheck income events (evaluated per date so start/end dates on deductions work accurately)
+  const paycheckEventsInRange: { date: string; amount: number; sourceName: string }[] = [];
   for (const inc of state.incomes) {
-    const occurrences = getIncomeOccurrences(inc, startDate, endDate);
-    for (const occ of occurrences) {
-      if (occ.amount <= 0) continue;
-      incomeEventsInRange.push({ date: occ.date, amount: occ.amount, sourceName: inc.name });
-      const taxNote =
-        occ.tax > 0
-          ? `Net pay (${formatCurrency(occ.gross)} − ${formatCurrency(occ.tax)} tax)`
-          : inc.frequency === 'hourly'
-          ? 'Hourly paycheck'
-          : 'Income';
+    if (!inc.isActive) continue;
+    const payDates = getIncomePayDates(inc, startDate, endDate);
+    for (const date of payDates) {
+      const breakdown = getIncomePaycheckBreakdown(inc, date);
+      if (breakdown.finalNetPay <= 0) continue;
+      paycheckEventsInRange.push({
+        date,
+        amount: breakdown.finalNetPay,
+        sourceName: inc.name,
+      });
+
+      const dedCash = getIncomePaycheckDeductionsTotal(inc, date);
+      const subtitleParts: string[] = [];
+      if (breakdown.taxes.total > 0 || dedCash > 0) {
+        subtitleParts.push(
+          `Net pay (${formatCurrency(breakdown.grossPay)} − ${formatCurrency(
+            breakdown.taxes.total
+          )} tax${dedCash > 0 ? ` − ${formatCurrency(dedCash)} ded.` : ''})`
+        );
+      } else {
+        subtitleParts.push(inc.frequency === 'hourly' ? 'Hourly paycheck' : 'Income');
+      }
+
       rawEvents.push({
-        id: `cf-inc-${inc.id}-${occ.date}-${rawEvents.length}`,
-        date: occ.date,
+        id: `cf-inc-${inc.id}-${date}-${rawEvents.length}`,
+        date,
         description: inc.name,
-        subtitle: taxNote,
+        subtitle: subtitleParts.join(' · '),
         type: 'income',
-        amount: roundCurrency(occ.amount),
+        amount: roundCurrency(breakdown.finalNetPay),
         sourceId: inc.id,
+      });
+    }
+
+    // 1b. Bonuses & commissions (one-time on exact date, recurring on schedule)
+    const annualBaseWages = getIncomePaycheckGross(inc) * getIncomePaychecksPerYear(inc);
+    const taxConfig = getEffectiveTaxConfig(inc);
+    for (const bonus of inc.bonuses ?? []) {
+      const dates = getBonusOccurrences(bonus, startDate, endDate);
+      if (dates.length === 0) continue;
+      const calc = calculateBonusNetAmount({ bonus, annualBaseWages, taxConfig });
+      if (calc.net <= 0) continue;
+      for (const date of dates) {
+        rawEvents.push({
+          id: `cf-bon-${bonus.id}-${date}-${rawEvents.length}`,
+          date,
+          description: `${bonus.name} (${inc.name})`,
+          subtitle:
+            calc.tax > 0
+              ? `${bonus.kind === 'one_time' ? 'One-time' : 'Recurring'} bonus (${formatCurrency(
+                  calc.gross
+                )} − ${formatCurrency(calc.tax)} tax)`
+              : `${bonus.kind === 'one_time' ? 'One-time' : 'Recurring'} bonus`,
+          type: 'bonus',
+          amount: calc.net,
+          sourceId: inc.id,
+        });
+      }
+    }
+  }
+
+  // 2. Paid-out Asset yield events (only when payoutMode === 'paid_out')
+  for (const asset of state.assets) {
+    if (!asset.isActive || !asset.yieldConfig?.enabled || asset.yieldConfig.payoutMode !== 'paid_out') {
+      continue;
+    }
+    const metrics = calculateAssetYieldMetrics(asset, state.selectedPeriod);
+    if (metrics.perPayoutAmount <= 0) continue;
+    const dates = getPaidOutYieldOccurrences(asset, startDate, endDate);
+    for (const date of dates) {
+      rawEvents.push({
+        id: `cf-yld-${asset.id}-${date}-${rawEvents.length}`,
+        date,
+        description: `${asset.name} Yield`,
+        subtitle: `Est. ${metrics.effectiveApyPercent}% APY paid out`,
+        type: 'yield',
+        amount: metrics.perPayoutAmount,
+        sourceId: asset.id,
+        linkedAssetId: asset.id,
       });
     }
   }
 
-  // 2. Expense events
+  // 3. Expense events
   for (const exp of state.expenses) {
     const occurrences = getExpenseOccurrences(exp, startDate, endDate);
     for (const occ of occurrences) {
@@ -568,60 +1046,64 @@ export function calculateCashFlow(state: FinanceState): CashFlowResult {
     }
   }
 
-  // 3. Automated savings contributions (only goals with autoEnabled === true)
-  for (const goal of state.savingsGoals) {
-    if (!goal.isActive || !goal.autoEnabled) continue;
+  // 4. Take-home asset transfers (only assets with autoContributionEnabled === true)
+  // Payroll-linked deductions are already subtracted from paycheck net pay above and NEVER repeated here.
+  for (const asset of state.assets) {
+    if (!asset.isActive || !asset.autoContributionEnabled) continue;
 
-    if (goal.contributionMethod === 'percentage') {
-      const pct = Math.min(100, Math.max(0, goal.percentageValue)) / 100;
+    if (asset.contributionMethod === 'percentage') {
+      const pct = Math.min(100, Math.max(0, asset.percentageValue)) / 100;
       if (pct > 0) {
-        for (const incEv of incomeEventsInRange) {
+        for (const incEv of paycheckEventsInRange) {
           const amt = roundCurrency(incEv.amount * pct);
           if (amt <= 0) continue;
           rawEvents.push({
-            id: `cf-sav-${goal.id}-${incEv.date}-${rawEvents.length}`,
+            id: `cf-trf-${asset.id}-${incEv.date}-${rawEvents.length}`,
             date: incEv.date,
-            description: `${goal.name} (${goal.percentageValue}%)`,
-            subtitle: `Auto from ${incEv.sourceName}`,
-            type: 'savings',
+            description: `${asset.name} (${asset.percentageValue}%)`,
+            subtitle: `Transfer from ${incEv.sourceName}`,
+            type: 'transfer',
             amount: -amt,
-            sourceId: goal.id,
+            sourceId: asset.id,
+            linkedAssetId: asset.id,
           });
         }
       }
     } else {
-      const amt = roundCurrency(Math.max(0, goal.fixedAmount));
+      const amt = roundCurrency(Math.max(0, asset.fixedAmount));
       if (amt <= 0) continue;
-      if (goal.fixedCadence === 'per_paycheck') {
-        for (const incEv of incomeEventsInRange) {
+      if (asset.fixedCadence === 'per_paycheck') {
+        for (const incEv of paycheckEventsInRange) {
           rawEvents.push({
-            id: `cf-sav-${goal.id}-${incEv.date}-${rawEvents.length}`,
+            id: `cf-trf-${asset.id}-${incEv.date}-${rawEvents.length}`,
             date: incEv.date,
-            description: `${goal.name} (Savings)`,
+            description: `${asset.name} Transfer`,
             subtitle: 'Auto per paycheck',
-            type: 'savings',
+            type: 'transfer',
             amount: -amt,
-            sourceId: goal.id,
+            sourceId: asset.id,
+            linkedAssetId: asset.id,
           });
         }
       } else {
         let dates: string[] = [];
-        if (goal.fixedCadence === 'weekly') {
+        if (asset.fixedCadence === 'weekly') {
           dates = getIntervalOccurrences(startDate, endDate, 7, undefined, 5);
-        } else if (goal.fixedCadence === 'biweekly') {
+        } else if (asset.fixedCadence === 'biweekly') {
           dates = getIntervalOccurrences(startDate, endDate, 14, undefined, 5);
         } else {
-          dates = getMonthDayOccurrences(startDate, endDate, [goal.transferDayOfMonth || 25]);
+          dates = getMonthDayOccurrences(startDate, endDate, [asset.transferDayOfMonth || 25]);
         }
         for (const date of dates) {
           rawEvents.push({
-            id: `cf-sav-${goal.id}-${date}-${rawEvents.length}`,
+            id: `cf-trf-${asset.id}-${date}-${rawEvents.length}`,
             date,
-            description: `${goal.name} (Savings)`,
-            subtitle: `Auto ${goal.fixedCadence}`,
-            type: 'savings',
+            description: `${asset.name} Transfer`,
+            subtitle: `Auto ${asset.fixedCadence}`,
+            type: 'transfer',
             amount: -amt,
-            sourceId: goal.id,
+            sourceId: asset.id,
+            linkedAssetId: asset.id,
           });
         }
       }
@@ -630,8 +1112,10 @@ export function calculateCashFlow(state: FinanceState): CashFlowResult {
 
   const typePriority: Record<CashFlowEvent['type'], number> = {
     income: 0,
-    expense: 1,
-    savings: 2,
+    bonus: 1,
+    yield: 2,
+    expense: 3,
+    transfer: 4,
   };
 
   rawEvents.sort((a, b) => {

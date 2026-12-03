@@ -8,25 +8,29 @@ import {
   ArrowDownCircle,
   ArrowUpCircle,
   Database,
+  Landmark,
   LayoutDashboard,
-  PiggyBank,
 } from 'lucide-react';
+import { AssetsView } from './components/AssetsView';
 import { DataBackupModal } from './components/DataBackupModal';
 import { ExpensesView } from './components/ExpensesView';
 import { IncomeView } from './components/IncomeView';
 import { ItemFormModal, ModalTarget } from './components/ItemFormModal';
 import { AppTab, OverviewView } from './components/OverviewView';
-import { SavingsView } from './components/SavingsView';
 import { createEmptyFinanceState, createSampleFinanceState } from './data/sampleData';
 import {
+  AssetAccount,
   BalancePeriod,
   CashFlowHorizon,
   ExpenseItem,
   FinanceState,
   IncomeSource,
-  SavingsGoal,
 } from './types/finance';
-import { calculateCashFlow, calculatePeriodSummary } from './utils/financeMath';
+import {
+  calculateCashFlow,
+  calculatePeriodSummary,
+  findPotentialDuplicateYieldIncomes,
+} from './utils/financeMath';
 import {
   loadFromIndexedDB,
   loadInitialStateSync,
@@ -37,7 +41,7 @@ const NAV_ITEMS: { id: AppTab; label: string; icon: typeof LayoutDashboard }[] =
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'income', label: 'Income', icon: ArrowUpCircle },
   { id: 'expenses', label: 'Expenses', icon: ArrowDownCircle },
-  { id: 'savings', label: 'Savings', icon: PiggyBank },
+  { id: 'assets', label: 'Assets', icon: Landmark },
 ];
 
 export default function App() {
@@ -76,6 +80,7 @@ export default function App() {
     setState((prev) => {
       const next = {
         ...updater(prev),
+        schemaVersion: 2,
         updatedAt: new Date().toISOString(),
       };
       persistFinanceState(next);
@@ -85,6 +90,7 @@ export default function App() {
 
   const summary = useMemo(() => calculatePeriodSummary(state), [state]);
   const cashFlow = useMemo(() => calculateCashFlow(state), [state]);
+  const duplicateYields = useMemo(() => findPotentialDuplicateYieldIncomes(state), [state]);
 
   const handleChangePeriod = (selectedPeriod: BalancePeriod) => {
     updateState((prev) => ({ ...prev, selectedPeriod }));
@@ -150,40 +156,61 @@ export default function App() {
     }));
   };
 
-  const handleSaveSavings = (goal: SavingsGoal) => {
+  const handleSaveAsset = (asset: AssetAccount) => {
     updateState((prev) => {
-      const exists = prev.savingsGoals.some((g) => g.id === goal.id);
+      const exists = prev.assets.some((a) => a.id === asset.id);
       return {
         ...prev,
-        savingsGoals: exists
-          ? prev.savingsGoals.map((g) => (g.id === goal.id ? goal : g))
-          : [...prev.savingsGoals, goal],
+        assets: exists
+          ? prev.assets.map((a) => (a.id === asset.id ? asset : a))
+          : [...prev.assets, asset],
       };
     });
   };
 
-  const handleToggleSavings = (id: string) => {
+  const handleToggleAsset = (id: string) => {
     updateState((prev) => ({
       ...prev,
-      savingsGoals: prev.savingsGoals.map((g) =>
-        g.id === id ? { ...g, isActive: !g.isActive } : g
-      ),
+      assets: prev.assets.map((a) => (a.id === id ? { ...a, isActive: !a.isActive } : a)),
     }));
   };
 
-  const handleDeleteSavings = (id: string) => {
+  const handleDeleteAsset = (id: string) => {
     updateState((prev) => ({
       ...prev,
-      savingsGoals: prev.savingsGoals.filter((g) => g.id !== id),
+      assets: prev.assets.filter((a) => a.id !== id),
+      incomes: prev.incomes.map((inc) => ({
+        ...inc,
+        deductions: (inc.deductions ?? []).map((d) =>
+          d.linkedAssetId === id
+            ? { ...d, linkedAssetId: undefined, employerMatchType: 'none', employerMatchAmount: undefined }
+            : d
+        ),
+      })),
+    }));
+  };
+
+  const handleMergeDuplicateYield = (incomeId: string) => {
+    updateState((prev) => ({
+      ...prev,
+      incomes: prev.incomes.map((i) => (i.id === incomeId ? { ...i, isActive: false } : i)),
+    }));
+  };
+
+  const handleDismissDuplicateYield = (incomeId: string) => {
+    updateState((prev) => ({
+      ...prev,
+      dismissedDuplicateYieldIncomeIds: Array.from(
+        new Set([...(prev.dismissedDuplicateYieldIncomeIds ?? []), incomeId])
+      ),
     }));
   };
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F8FAFC] text-slate-900">
-      {/* Top Bar (Desktop 3-zone contract; Compact header on mobile) */}
+      {/* Top Bar */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-13 sm:h-16 flex items-center justify-between gap-8">
-          {/* Zone 1: Brand wordmark */}
           <button
             type="button"
             onClick={() => setActiveTab('overview')}
@@ -192,7 +219,6 @@ export default function App() {
             ClearFlow
           </button>
 
-          {/* Zone 2: Desktop Navigation */}
           <nav
             aria-label="Primary sections"
             className="hidden md:flex items-center gap-7 text-sm font-medium"
@@ -216,7 +242,6 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: Single Primary Action */}
           <div className="shrink-0">
             <button
               type="button"
@@ -241,7 +266,7 @@ export default function App() {
             cashFlowHorizon={state.cashFlowHorizon}
             incomeCount={state.incomes.filter((i) => i.isActive).length}
             expenseCount={state.expenses.filter((e) => e.isActive).length}
-            savingsCount={state.savingsGoals.filter((g) => g.isActive).length}
+            assetCount={state.assets.filter((a) => a.isActive).length}
             onChangePeriod={handleChangePeriod}
             onChangeStartingBalance={handleChangeStartingBalance}
             onChangeHorizon={handleChangeHorizon}
@@ -253,14 +278,22 @@ export default function App() {
         {activeTab === 'income' && (
           <IncomeView
             incomes={state.incomes}
+            assets={state.assets}
+            derivedYields={summary.derivedYields}
+            duplicateYields={duplicateYields}
             selectedPeriod={state.selectedPeriod}
             totalPeriodGrossIncome={summary.totalGrossIncome}
             totalPeriodTaxes={summary.totalTaxes}
+            totalPeriodPayrollDeductions={summary.totalPayrollDeductions}
+            totalPeriodPaidOutYield={summary.totalPaidOutYield}
             totalPeriodIncome={summary.totalIncome}
             onAdd={() => setModalTarget({ type: 'income' })}
             onEdit={(item) => setModalTarget({ type: 'income', item })}
+            onEditAsset={(item) => setModalTarget({ type: 'asset', item })}
             onToggle={handleToggleIncome}
             onDelete={handleDeleteIncome}
+            onMergeDuplicateYield={handleMergeDuplicateYield}
+            onDismissDuplicateYield={handleDismissDuplicateYield}
           />
         )}
 
@@ -278,28 +311,35 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'savings' && (
-          <SavingsView
-            goals={state.savingsGoals}
+        {activeTab === 'assets' && (
+          <AssetsView
+            assets={state.assets}
             incomes={state.incomes}
             selectedPeriod={state.selectedPeriod}
-            totalPeriodSavings={summary.totalSavings}
-            onAdd={() => setModalTarget({ type: 'savings' })}
-            onEdit={(item) => setModalTarget({ type: 'savings', item })}
-            onUpdateGoal={handleSaveSavings}
+            totalTakeHomeAssetTransfers={summary.totalTakeHomeAssetTransfers}
+            totalPayrollAssetContributions={summary.totalPayrollAssetContributions}
+            totalEmployerMatches={summary.totalEmployerMatches}
+            accessibleAssetsTotal={summary.accessibleAssetsTotal}
+            retirementAssetsTotal={summary.retirementAssetsTotal}
+            totalReinvestedYield={summary.totalReinvestedYield}
+            totalPaidOutYield={summary.totalPaidOutYield}
+            onAdd={() => setModalTarget({ type: 'asset' })}
+            onEdit={(item) => setModalTarget({ type: 'asset', item })}
+            onUpdateAsset={handleSaveAsset}
             onAdjustStartingBalance={(delta) =>
               updateState((prev) => ({
                 ...prev,
-                startingBalance: Math.round((prev.startingBalance + delta + Number.EPSILON) * 100) / 100,
+                startingBalance:
+                  Math.round((prev.startingBalance + delta + Number.EPSILON) * 100) / 100,
               }))
             }
-            onToggle={handleToggleSavings}
-            onDelete={handleDeleteSavings}
+            onToggle={handleToggleAsset}
+            onDelete={handleDeleteAsset}
           />
         )}
       </main>
 
-      {/* Mobile Bottom Tab Bar (Thumb-zone navigation) */}
+      {/* Mobile Bottom Tab Bar */}
       <nav
         aria-label="Mobile navigation"
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe"
@@ -330,10 +370,11 @@ export default function App() {
       {/* Add / Edit Item Modal */}
       <ItemFormModal
         target={modalTarget}
+        assets={state.assets}
         onClose={() => setModalTarget(null)}
         onSaveIncome={handleSaveIncome}
         onSaveExpense={handleSaveExpense}
-        onSaveSavings={handleSaveSavings}
+        onSaveAsset={handleSaveAsset}
       />
 
       {/* Data Backup / Reset Modal */}

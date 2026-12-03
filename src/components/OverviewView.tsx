@@ -1,5 +1,5 @@
-import React from 'react';
-import { Plus, ArrowRight } from 'lucide-react';
+import React, { useState } from 'react';
+import { ArrowRight, ChevronDown, ChevronUp, Info, Plus } from 'lucide-react';
 import {
   BalancePeriod,
   CashFlowHorizon,
@@ -9,7 +9,7 @@ import {
 import { formatCurrency, PERIOD_LABELS } from '../utils/financeMath';
 import { CashFlowLedger } from './CashFlowLedger';
 
-export type AppTab = 'overview' | 'income' | 'expenses' | 'savings';
+export type AppTab = 'overview' | 'income' | 'expenses' | 'assets';
 
 interface OverviewViewProps {
   summary: PeriodSummary;
@@ -19,12 +19,12 @@ interface OverviewViewProps {
   cashFlowHorizon: CashFlowHorizon;
   incomeCount: number;
   expenseCount: number;
-  savingsCount: number;
+  assetCount: number;
   onChangePeriod: (period: BalancePeriod) => void;
   onChangeStartingBalance: (value: number) => void;
   onChangeHorizon: (horizon: CashFlowHorizon) => void;
   onNavigateTab: (tab: AppTab) => void;
-  onQuickAdd: (kind: 'income' | 'expense' | 'savings') => void;
+  onQuickAdd: (kind: 'income' | 'expense' | 'asset') => void;
 }
 
 export const OverviewView: React.FC<OverviewViewProps> = ({
@@ -35,19 +35,20 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   cashFlowHorizon,
   incomeCount,
   expenseCount,
-  savingsCount,
+  assetCount,
   onChangePeriod,
   onChangeStartingBalance,
   onChangeHorizon,
   onNavigateTab,
   onQuickAdd,
 }) => {
+  const [showMathNotes, setShowMathNotes] = useState(false);
   const isPositive = summary.overallBalance >= -0.004;
   const hasShortage = cashFlow.lowestBalance < -0.004;
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-      {/* Left Column: Overall Financial Balance + Breakdown */}
+      {/* Left Column: Overall Financial Balance + Assets Snapshot */}
       <div className="lg:col-span-5 space-y-6">
         <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6">
           <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200">
@@ -56,7 +57,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 Overall Financial Balance
               </h1>
               <p className="text-xs text-slate-500 mt-0.5">
-                Income minus expenses and planned savings
+                Net take-home pay minus expenses and take-home asset transfers
               </p>
             </div>
           </div>
@@ -97,7 +98,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               <span aria-hidden="true" className="text-slate-300">
                 ·
               </span>
-              <span className="text-slate-500">{PERIOD_LABELS[selectedPeriod]} projection</span>
+              <span className="text-slate-500">{PERIOD_LABELS[selectedPeriod]} recurring</span>
             </div>
 
             <div
@@ -110,10 +111,10 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 
             <p className="mt-2 text-sm text-slate-600 leading-relaxed">
               {isPositive
-                ? `After all projected expenses and planned savings, you have ${formatCurrency(
+                ? `After taxes, payroll deductions, expenses, and take-home transfers, you have ${formatCurrency(
                     summary.overallBalance
                   )} left over each ${selectedPeriod === 'annually' ? 'year' : selectedPeriod.replace('ly', '')}.`
-                : `Your projected expenses and planned savings exceed your income by ${formatCurrency(
+                : `Your expenses and planned transfers exceed your recurring net income by ${formatCurrency(
                     Math.abs(summary.overallBalance)
                   )}.`}
             </p>
@@ -131,10 +132,10 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             )}
           </div>
 
-          {/* Simple Mathematical Breakdown Table */}
+          {/* Mathematical Breakdown Table */}
           <div className="pt-4">
             <div className="flex items-center justify-between text-xs font-medium text-slate-400 pb-2">
-              <span>Financial category</span>
+              <span>Cash-flow category</span>
               <span>Amount</span>
             </div>
 
@@ -146,17 +147,27 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                     onClick={() => onNavigateTab('income')}
                     className="group inline-flex items-center gap-1.5 text-sm font-medium text-slate-900 hover:text-slate-600 transition-colors"
                   >
-                    <span>{summary.totalTaxes > 0 ? 'Total net income' : 'Total income'}</span>
+                    <span>
+                      {summary.totalTaxes > 0 || summary.totalPayrollDeductions > 0
+                        ? 'Total net income'
+                        : 'Total income'}
+                    </span>
                     <ArrowRight className="w-3.5 h-3.5 text-slate-400 group-hover:translate-x-0.5 transition-transform" />
                   </button>
                   <div className="text-xs text-slate-500 tabular-nums">
                     {incomeCount} active {incomeCount === 1 ? 'source' : 'sources'}
-                    {summary.totalTaxes > 0 && (
+                    {(summary.totalTaxes > 0 || summary.totalPayrollDeductions > 0) && (
                       <>
                         {' · '}
-                        Gross {formatCurrency(summary.totalGrossIncome)} −{' '}
-                        {formatCurrency(summary.totalTaxes)} taxes
+                        Gross {formatCurrency(summary.totalGrossIncome)}
+                        {summary.totalTaxes > 0 ? ` − ${formatCurrency(summary.totalTaxes)} tax` : ''}
+                        {summary.totalPayrollDeductions > 0
+                          ? ` − ${formatCurrency(summary.totalPayrollDeductions)} ded.`
+                          : ''}
                       </>
+                    )}
+                    {summary.totalPaidOutYield > 0 && (
+                      <> · +{formatCurrency(summary.totalPaidOutYield)} paid yield</>
                     )}
                   </div>
                 </div>
@@ -192,19 +203,22 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 <div className="min-w-0">
                   <button
                     type="button"
-                    onClick={() => onNavigateTab('savings')}
+                    onClick={() => onNavigateTab('assets')}
                     className="group inline-flex items-center gap-1.5 text-sm font-medium text-slate-900 hover:text-slate-600 transition-colors"
                   >
-                    <span>Planned savings</span>
+                    <span>Take-home asset transfers</span>
                     <ArrowRight className="w-3.5 h-3.5 text-slate-400 group-hover:translate-x-0.5 transition-transform" />
                   </button>
-                  <div className="text-xs text-slate-500">
-                    {savingsCount} active {savingsCount === 1 ? 'goal' : 'goals'}
+                  <div className="text-xs text-slate-500 tabular-nums">
+                    {assetCount} active {assetCount === 1 ? 'account' : 'accounts'}
+                    {summary.totalPayrollAssetContributions > 0 && (
+                      <> · +{formatCurrency(summary.totalPayrollAssetContributions)} via payroll</>
+                    )}
                   </div>
                 </div>
                 <span className="font-mono text-base font-medium tabular-nums text-slate-900 shrink-0">
-                  {summary.totalSavings > 0
-                    ? `-${formatCurrency(summary.totalSavings)}`
+                  {summary.totalTakeHomeAssetTransfers > 0
+                    ? `-${formatCurrency(summary.totalTakeHomeAssetTransfers)}`
                     : '$0'}
                 </span>
               </div>
@@ -242,12 +256,112 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => onQuickAdd('savings')}
+              onClick={() => onQuickAdd('asset')}
               className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors whitespace-nowrap"
             >
               <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Savings</span>
+              <span>Asset</span>
             </button>
+          </div>
+        </section>
+
+        {/* Assets Snapshot: Accessible vs Retirement explicitly separated */}
+        <section className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">Assets Overview</h2>
+              <p className="text-xs text-slate-500">
+                Tracked separately from recurring cash-flow balance
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateTab('assets')}
+              className="text-xs font-medium text-slate-700 hover:text-slate-900 inline-flex items-center gap-1"
+            >
+              <span>Manage</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5">
+              <div className="text-[11px] font-medium text-slate-500">Accessible Assets</div>
+              <div className="mt-1 font-mono text-xl font-semibold text-slate-900 tabular-nums">
+                {formatCurrency(summary.accessibleAssetsTotal)}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-0.5">Savings, Investing, Other</div>
+            </div>
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5">
+              <div className="text-[11px] font-medium text-slate-500">Retirement Assets</div>
+              <div className="mt-1 font-mono text-xl font-semibold text-slate-700 tabular-nums">
+                {formatCurrency(summary.retirementAssetsTotal)}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-0.5">401(k), IRA, Roth</div>
+            </div>
+          </div>
+
+          {(summary.totalEmployerMatches > 0 || summary.totalReinvestedYield > 0) && (
+            <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 tabular-nums">
+              {summary.totalEmployerMatches > 0 && (
+                <span>
+                  Employer match:{' '}
+                  <strong className="font-mono text-emerald-700">
+                    +{formatCurrency(summary.totalEmployerMatches)}
+                  </strong>
+                  /{selectedPeriod.replace('ly', '')}
+                </span>
+              )}
+              {summary.totalReinvestedYield > 0 && (
+                <span>
+                  Reinvested yield:{' '}
+                  <strong className="font-mono text-slate-800">
+                    +{formatCurrency(summary.totalReinvestedYield)}
+                  </strong>
+                  /{selectedPeriod.replace('ly', '')}
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Explicit Math Rules Disclosure */}
+          <div className="pt-2 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={() => setShowMathNotes((v) => !v)}
+              className="w-full flex items-center justify-between text-xs font-medium text-slate-600 hover:text-slate-900 py-1"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Info className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>How overall balance & cash flow work</span>
+              </span>
+              {showMathNotes ? (
+                <ChevronUp className="w-4 h-4" />
+              ) : (
+                <ChevronDown className="w-4 h-4" />
+              )}
+            </button>
+            {showMathNotes && (
+              <ul className="mt-2 space-y-1.5 text-[11px] text-slate-600 leading-relaxed list-disc pl-4">
+                <li>
+                  <strong>Overall Balance</strong> = Recurring Net Pay + Recurring Net Bonuses +
+                  Paid-Out Yield − Expenses − Take-Home Asset Transfers. Retirement balances are
+                  excluded from spendable cash balance and shown separately above.
+                </li>
+                <li>
+                  <strong>Payroll deductions</strong> (401k, HSA, health, garnishments) reduce
+                  net pay once and credit linked Assets without ever counting again as expenses.
+                </li>
+                <li>
+                  <strong>Employer match & reinvested yield</strong> credit Asset growth only and
+                  never enter take-home pay or cash flow.
+                </li>
+                <li>
+                  <strong>One-time bonuses</strong> appear only on their date in Cash Flow and never
+                  repeat in your recurring balance.
+                </li>
+              </ul>
+            )}
           </div>
         </section>
       </div>

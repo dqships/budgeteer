@@ -10,6 +10,7 @@ function getCurrentMonthAnchor(day: number): string {
 
 export function createSampleFinanceState(): FinanceState {
   return {
+    schemaVersion: 2,
     startingBalance: 0,
     selectedPeriod: 'monthly',
     cashFlowHorizon: 'this_month',
@@ -21,8 +22,14 @@ export function createSampleFinanceState(): FinanceState {
         amount: 1500,
         customMode: 'monthDays',
         customMonthDays: [1, 15],
-        taxState: '',
-        taxPerPaycheck: 0,
+        taxConfig: {
+          enabled: false,
+          taxYear: 2026,
+          stateCode: '',
+          filingStatus: 'single',
+        },
+        deductions: [],
+        bonuses: [],
         isActive: true,
         notes: 'Two $1,500 paychecks per month',
       },
@@ -92,14 +99,16 @@ export function createSampleFinanceState(): FinanceState {
         isActive: true,
       },
     ],
-    savingsGoals: [
+    assets: [
       {
         id: 'sav-emergency',
         name: 'Emergency Fund',
+        type: 'savings',
+        balance: 1200,
+        balanceDate: getCurrentMonthAnchor(1),
         targetAmount: 6000,
-        currentSaved: 1200,
         targetDate: '',
-        autoEnabled: true,
+        autoContributionEnabled: true,
         contributionMethod: 'percentage',
         percentageValue: 10,
         fixedAmount: 150,
@@ -109,18 +118,21 @@ export function createSampleFinanceState(): FinanceState {
         isActive: true,
       },
     ],
+    dismissedDuplicateYieldIncomeIds: [],
     updatedAt: getCurrentMonthAnchor(1),
   };
 }
 
 export function createEmptyFinanceState(): FinanceState {
   return {
+    schemaVersion: 2,
     startingBalance: 0,
     selectedPeriod: 'monthly',
     cashFlowHorizon: 'this_month',
     incomes: [],
     expenses: [],
-    savingsGoals: [],
+    assets: [],
+    dismissedDuplicateYieldIncomeIds: [],
     updatedAt: new Date().toISOString(),
   };
 }

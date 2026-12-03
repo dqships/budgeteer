@@ -85,7 +85,7 @@ export const DataBackupModal: React.FC<DataBackupModalProps> = ({
 
         <div className="p-6 space-y-4">
           <p className="text-sm text-slate-600 leading-relaxed">
-            Your income sources, expenses, savings goals, and starting balance are saved
+            Your income sources, expenses, asset accounts, and starting balance are saved
             automatically in your browser&apos;s persistent storage.
           </p>
 
@@ -150,7 +150,7 @@ export const DataBackupModal: React.FC<DataBackupModalProps> = ({
             ) : (
               <div className="bg-red-50 border border-red-200 rounded-xl p-3.5 space-y-2.5">
                 <p className="text-xs font-medium text-red-800">
-                  Remove all incomes, expenses, and savings goals?
+                  Remove all incomes, expenses, and asset accounts?
                 </p>
                 <div className="grid grid-cols-2 gap-2">
                   <button

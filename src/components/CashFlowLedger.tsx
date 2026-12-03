@@ -1,5 +1,13 @@
 import React, { useMemo, useState } from 'react';
-import { AlertTriangle, CheckCircle2, ArrowUpRight, ArrowDownRight, PiggyBank } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowDownRight,
+  ArrowRightLeft,
+  ArrowUpRight,
+  CheckCircle2,
+  Gift,
+  Sparkles,
+} from 'lucide-react';
 import { CashFlowHorizon, CashFlowResult } from '../types/finance';
 import {
   formatCurrency,
@@ -47,7 +55,9 @@ export const CashFlowLedger: React.FC<CashFlowLedgerProps> = ({
 
   const filteredEvents = useMemo(() => {
     if (filter === 'income') {
-      return cashFlow.events.filter((e) => e.type === 'income');
+      return cashFlow.events.filter(
+        (e) => e.type === 'income' || e.type === 'bonus' || e.type === 'yield'
+      );
     }
     if (filter === 'shortages') {
       return cashFlow.events.filter((e) => e.isNegativeBalance);
@@ -65,7 +75,7 @@ export const CashFlowLedger: React.FC<CashFlowLedgerProps> = ({
             Paycheck-by-Paycheck Cash Flow
           </h2>
           <p className="text-sm text-slate-500 mt-0.5">
-            Running balance across every paycheck, bill, and savings transfer
+            Running balance across every paycheck, bonus, bill, paid yield, and asset transfer
           </p>
         </div>
 
@@ -206,7 +216,7 @@ export const CashFlowLedger: React.FC<CashFlowLedgerProps> = ({
                 : 'text-slate-600 hover:bg-slate-100'
             }`}
           >
-            Paychecks
+            Inflows
           </button>
           <button
             type="button"
@@ -227,7 +237,7 @@ export const CashFlowLedger: React.FC<CashFlowLedgerProps> = ({
         <div className="py-12 text-center">
           <p className="text-sm font-medium text-slate-700">No scheduled cash-flow events yet</p>
           <p className="text-xs text-slate-500 mt-1">
-            Add an income source, expense, or savings goal to trace your balance over time.
+            Add an income source, expense, or asset transfer to trace your balance over time.
           </p>
         </div>
       ) : filteredEvents.length === 0 ? (
@@ -298,8 +308,12 @@ export const CashFlowLedger: React.FC<CashFlowLedgerProps> = ({
                   <div className="flex items-center gap-2 min-w-0">
                     {ev.type === 'income' ? (
                       <ArrowUpRight className="w-3.5 h-3.5 text-emerald-700 shrink-0" aria-hidden="true" />
-                    ) : ev.type === 'savings' ? (
-                      <PiggyBank className="w-3.5 h-3.5 text-slate-600 shrink-0" aria-hidden="true" />
+                    ) : ev.type === 'bonus' ? (
+                      <Gift className="w-3.5 h-3.5 text-emerald-700 shrink-0" aria-hidden="true" />
+                    ) : ev.type === 'yield' ? (
+                      <Sparkles className="w-3.5 h-3.5 text-emerald-700 shrink-0" aria-hidden="true" />
+                    ) : ev.type === 'transfer' ? (
+                      <ArrowRightLeft className="w-3.5 h-3.5 text-slate-600 shrink-0" aria-hidden="true" />
                     ) : (
                       <ArrowDownRight className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
                     )}
@@ -310,7 +324,7 @@ export const CashFlowLedger: React.FC<CashFlowLedgerProps> = ({
                   <div className="text-xs text-slate-500 pl-5 truncate">{ev.subtitle}</div>
                 </div>
 
-                {/* Change + Running Balance (stacked on mobile, separate cols on sm+) */}
+                {/* Change + Running Balance */}
                 <div className="col-span-4 sm:col-span-2 text-right font-mono text-xs sm:text-sm tabular-nums">
                   <span
                     className={
