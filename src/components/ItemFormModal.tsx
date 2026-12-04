@@ -10,15 +10,20 @@ import {
 import {
   AssetAccount,
   AssetType,
+  AutoPaymentMode,
   BonusItem,
   CustomScheduleMode,
+  DebtAccount,
+  DebtCategory,
   DeductionCategory,
   DeductionFrequency,
+  ExpenseCategory,
   ExpenseFrequency,
   ExpenseItem,
   ExpenseKind,
   FilingStatus,
   HourlyPayCadence,
+  HousingMode,
   IncomeFrequency,
   IncomeSource,
   PaycheckTaxConfig,
@@ -43,15 +48,18 @@ import { calculateBonusNetAmount, calculatePaycheckBreakdown } from '../utils/ta
 export type ModalTarget =
   | { type: 'income'; item?: IncomeSource }
   | { type: 'expense'; item?: ExpenseItem }
-  | { type: 'asset'; item?: AssetAccount };
+  | { type: 'asset'; item?: AssetAccount }
+  | { type: 'debt'; item?: DebtAccount };
 
 interface ItemFormModalProps {
   target: ModalTarget | null;
   assets: AssetAccount[];
+  debts: DebtAccount[];
   onClose: () => void;
   onSaveIncome: (income: IncomeSource) => void;
   onSaveExpense: (expense: ExpenseItem) => void;
   onSaveAsset: (asset: AssetAccount) => void;
+  onSaveDebt: (debt: DebtAccount) => void;
 }
 
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -76,10 +84,20 @@ const ASSET_PRESETS: { name: string; type: AssetType }[] = [
   { name: '401(k)', type: 'retirement' },
   { name: 'Roth IRA', type: 'retirement' },
   { name: 'Brokerage Account', type: 'investing' },
+  { name: 'Primary Home', type: 'property' },
+  { name: 'Vehicle', type: 'property' },
 ];
 
-const EXPENSE_PRESETS = ['Rent', 'Car Payment', 'Insurance', 'Phone Bill', 'Groceries', 'Gas'];
+const EXPENSE_PRESETS = ['Housing', 'Car Payment', 'Insurance', 'Phone Bill', 'Groceries', 'Gas'];
 const INCOME_PRESETS = ['Primary Job', 'Side Hustle', 'Freelance Work', 'Part-Time Shifts'];
+const DEBT_PRESETS: { name: string; category: DebtCategory }[] = [
+  { name: 'Credit Card', category: 'credit_card' },
+  { name: 'Auto Loan', category: 'auto' },
+  { name: 'Mortgage', category: 'mortgage' },
+  { name: 'Student Loan', category: 'student' },
+  { name: 'Personal Loan', category: 'personal' },
+  { name: 'Medical Bill', category: 'medical' },
+];
 
 const DEDUCTION_CATEGORY_LABELS: Record<DeductionCategory, string> = {
   retirement_traditional: 'Traditional 401(k) / 403(b)',
@@ -108,10 +126,12 @@ function parseOptionalNumber(raw: string): number | undefined {
 export const ItemFormModal: React.FC<ItemFormModalProps> = ({
   target,
   assets,
+  debts,
   onClose,
   onSaveIncome,
   onSaveExpense,
   onSaveAsset,
+  onSaveDebt,
 }) => {
   const todayIso = toISODate(new Date());
 
@@ -189,6 +209,9 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
   // Expense state
   const [expName, setExpName] = useState('');
   const [expKind, setExpKind] = useState<ExpenseKind>('fixed');
+  const [expCategory, setExpCategory] = useState<ExpenseCategory>('general');
+  const [expHousingMode, setExpHousingMode] = useState<HousingMode>('rent');
+  const [expAutoMode, setExpAutoMode] = useState<AutoPaymentMode>('loan');
   const [expAmount, setExpAmount] = useState('');
   const [expFreq, setExpFreq] = useState<ExpenseFrequency>('monthly');
   const [expDayOfMonth, setExpDayOfMonth] = useState('1');
@@ -196,12 +219,28 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
   const [expDayOfWeek, setExpDayOfWeek] = useState(1);
   const [expAnchorDate, setExpAnchorDate] = useState(todayIso);
   const [expCustomInterval, setExpCustomInterval] = useState('14');
+  const [expChargedCardId, setExpChargedCardId] = useState('');
+  // Expense linked loan & breakdown
+  const [expLoanLinkMode, setExpLoanLinkMode] = useState<'none' | 'existing' | 'new'>('none');
+  const [expLinkedDebtId, setExpLinkedDebtId] = useState('');
+  const [newLoanBalance, setNewLoanBalance] = useState('');
+  const [newLoanApr, setNewLoanApr] = useState('');
+  const [expEscrow, setExpEscrow] = useState('');
+  const [expInsurance, setExpInsurance] = useState('');
+  const [expFees, setExpFees] = useState('');
+  const [expBreakdownProvided, setExpBreakdownProvided] = useState(false);
+  // Optional linked property value for Home / Car
+  const [expPropertyMode, setExpPropertyMode] = useState<'none' | 'existing' | 'new'>('none');
+  const [expLinkedPropertyId, setExpLinkedPropertyId] = useState('');
+  const [newPropertyName, setNewPropertyName] = useState('');
+  const [newPropertyValue, setNewPropertyValue] = useState('');
 
   // Asset state
   const [assetName, setAssetName] = useState('');
   const [assetType, setAssetType] = useState<AssetType>('savings');
   const [assetBalance, setAssetBalance] = useState('0');
   const [assetBalanceDate, setAssetBalanceDate] = useState(todayIso);
+  const [assetLinkedDebtId, setAssetLinkedDebtId] = useState('');
   const [assetTarget, setAssetTarget] = useState('');
   const [assetTargetDate, setAssetTargetDate] = useState('');
   const [assetAutoEnabled, setAssetAutoEnabled] = useState(false);
@@ -221,6 +260,16 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
     'monthly'
   );
   const [yieldPayoutDay, setYieldPayoutDay] = useState('28');
+
+  // Debt state
+  const [debtName, setDebtName] = useState('');
+  const [debtCategory, setDebtCategory] = useState<DebtCategory>('credit_card');
+  const [debtBalance, setDebtBalance] = useState('');
+  const [debtBalanceDate, setDebtBalanceDate] = useState(todayIso);
+  const [debtApr, setDebtApr] = useState('');
+  const [debtMinPay, setDebtMinPay] = useState('');
+  const [debtDueDay, setDebtDueDay] = useState('');
+  const [debtLinkedAssetId, setDebtLinkedAssetId] = useState('');
 
   const [error, setError] = useState<string | null>(null);
 
@@ -324,6 +373,9 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
       if (item) {
         setExpName(item.name);
         setExpKind(item.kind);
+        setExpCategory(item.category ?? 'general');
+        setExpHousingMode(item.housingMode ?? 'rent');
+        setExpAutoMode(item.autoMode ?? 'loan');
         setExpAmount(String(item.amount || ''));
         setExpFreq(item.frequency);
         setExpDayOfMonth(String(item.dayOfMonth ?? 1));
@@ -331,9 +383,25 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
         setExpDayOfWeek(item.dayOfWeek ?? 1);
         setExpAnchorDate(item.anchorDate || todayIso);
         setExpCustomInterval(String(item.customIntervalDays ?? 14));
+        setExpChargedCardId(item.chargedToDebtId ?? '');
+        setExpLinkedDebtId(item.linkedDebtId ?? '');
+        setExpLoanLinkMode(item.linkedDebtId ? 'existing' : 'none');
+        setNewLoanBalance('');
+        setNewLoanApr('');
+        setExpEscrow(item.escrowAmount ? String(item.escrowAmount) : '');
+        setExpInsurance(item.insuranceAmount ? String(item.insuranceAmount) : '');
+        setExpFees(item.feesAmount ? String(item.feesAmount) : '');
+        setExpBreakdownProvided(Boolean(item.breakdownProvided));
+        setExpLinkedPropertyId(item.linkedPropertyAssetId ?? '');
+        setExpPropertyMode(item.linkedPropertyAssetId ? 'existing' : 'none');
+        setNewPropertyName('');
+        setNewPropertyValue('');
       } else {
         setExpName('');
         setExpKind('fixed');
+        setExpCategory('general');
+        setExpHousingMode('rent');
+        setExpAutoMode('loan');
         setExpAmount('');
         setExpFreq('monthly');
         setExpDayOfMonth('1');
@@ -341,6 +409,19 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
         setExpDayOfWeek(1);
         setExpAnchorDate(todayIso);
         setExpCustomInterval('14');
+        setExpChargedCardId('');
+        setExpLinkedDebtId('');
+        setExpLoanLinkMode('none');
+        setNewLoanBalance('');
+        setNewLoanApr('');
+        setExpEscrow('');
+        setExpInsurance('');
+        setExpFees('');
+        setExpBreakdownProvided(false);
+        setExpLinkedPropertyId('');
+        setExpPropertyMode('none');
+        setNewPropertyName('');
+        setNewPropertyValue('');
       }
     } else if (target.type === 'asset') {
       const item = target.item;
@@ -349,6 +430,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
         setAssetType(item.type);
         setAssetBalance(String(item.balance ?? 0));
         setAssetBalanceDate(item.balanceDate || todayIso);
+        setAssetLinkedDebtId(item.linkedDebtId ?? '');
         setAssetTarget(item.targetAmount ? String(item.targetAmount) : '');
         setAssetTargetDate(item.targetDate || '');
         setAssetAutoEnabled(item.autoContributionEnabled);
@@ -371,6 +453,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
         setAssetType('savings');
         setAssetBalance('0');
         setAssetBalanceDate(todayIso);
+        setAssetLinkedDebtId('');
         setAssetTarget('');
         setAssetTargetDate('');
         setAssetAutoEnabled(false);
@@ -387,6 +470,27 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
         setYieldPayoutMode('stays_in_account');
         setYieldPayoutFreq('monthly');
         setYieldPayoutDay('28');
+      }
+    } else if (target.type === 'debt') {
+      const item = target.item;
+      if (item) {
+        setDebtName(item.name);
+        setDebtCategory(item.category);
+        setDebtBalance(String(item.balance ?? 0));
+        setDebtBalanceDate(item.balanceDate || todayIso);
+        setDebtApr(typeof item.apr === 'number' ? String(item.apr) : '');
+        setDebtMinPay(typeof item.minimumPayment === 'number' ? String(item.minimumPayment) : '');
+        setDebtDueDay(typeof item.dueDayOfMonth === 'number' ? String(item.dueDayOfMonth) : '');
+        setDebtLinkedAssetId(item.linkedAssetId ?? '');
+      } else {
+        setDebtName('');
+        setDebtCategory('credit_card');
+        setDebtBalance('');
+        setDebtBalanceDate(todayIso);
+        setDebtApr('');
+        setDebtMinPay('');
+        setDebtDueDay('');
+        setDebtLinkedAssetId('');
       }
     }
   }, [target, todayIso]);
@@ -710,17 +814,128 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
         return;
       }
 
+      const isFinancedObligation =
+        (expCategory === 'housing' && expHousingMode === 'mortgage') ||
+        (expCategory === 'auto' && expAutoMode === 'loan') ||
+        expCategory === 'debt_payment';
+
+      let resolvedDebtId: string | undefined = undefined;
+      if (isFinancedObligation) {
+        if (expLoanLinkMode === 'existing' && expLinkedDebtId) {
+          resolvedDebtId = expLinkedDebtId;
+        } else if (expLoanLinkMode === 'new') {
+          const owed = Number(newLoanBalance);
+          if (!(owed > 0)) {
+            setError('Enter the current loan amount owed or choose an existing debt.');
+            return;
+          }
+          const createdDebtId = generateId('debt');
+          const aprNum = parseOptionalNumber(newLoanApr);
+          const createdDebt: DebtAccount = {
+            id: createdDebtId,
+            name: expCategory === 'housing' ? `${name} Mortgage` : `${name} Loan`,
+            category: expCategory === 'housing' ? 'mortgage' : 'auto',
+            balance: owed,
+            balanceDate: todayIso,
+            balanceUpdatedAt: new Date().toISOString(),
+            apr: aprNum,
+            minimumPayment: amount,
+            dueDayOfMonth: Math.min(31, Math.max(1, Number(expDayOfMonth) || 1)),
+            isActive: true,
+          };
+          onSaveDebt(createdDebt);
+          resolvedDebtId = createdDebtId;
+        }
+      }
+
+      let resolvedPropertyId: string | undefined = undefined;
+      const supportsProperty = expCategory === 'housing' || expCategory === 'auto';
+      if (supportsProperty) {
+        if (expPropertyMode === 'existing' && expLinkedPropertyId) {
+          resolvedPropertyId = expLinkedPropertyId;
+        } else if (expPropertyMode === 'new') {
+          const propVal = Number(newPropertyValue);
+          if (!(propVal > 0)) {
+            setError('Enter the current property value or turn off property tracking.');
+            return;
+          }
+          const createdPropId = generateId('asset');
+          onSaveAsset({
+            id: createdPropId,
+            name:
+              newPropertyName.trim() ||
+              (expCategory === 'housing' ? 'Primary Home' : 'Vehicle Value'),
+            type: 'property',
+            balance: propVal,
+            balanceDate: todayIso,
+            balanceUpdatedAt: new Date().toISOString(),
+            linkedDebtId: resolvedDebtId,
+            autoContributionEnabled: false,
+            contributionMethod: 'fixed',
+            percentageValue: 0,
+            fixedAmount: 0,
+            fixedCadence: 'monthly',
+            transferDayOfMonth: 25,
+            transactions: [],
+            isActive: true,
+          });
+          resolvedPropertyId = createdPropId;
+        }
+      }
+
       onSaveExpense({
         id: target.item?.id ?? generateId('exp'),
         name,
         kind: expKind,
+        category: expCategory,
+        housingMode: expCategory === 'housing' ? expHousingMode : undefined,
+        autoMode: expCategory === 'auto' ? expAutoMode : undefined,
         amount,
         frequency: expFreq,
         dayOfMonth: Math.min(31, Math.max(1, Number(expDayOfMonth) || 1)),
         monthOfYear: expMonthOfYear,
         dayOfWeek: expDayOfWeek,
         anchorDate: expAnchorDate || todayIso,
+        startDate: target.item?.startDate || todayIso,
         customIntervalDays: Math.max(1, Number(expCustomInterval) || 14),
+        linkedDebtId: resolvedDebtId,
+        linkedPropertyAssetId: resolvedPropertyId,
+        chargedToDebtId: !isFinancedObligation && expChargedCardId ? expChargedCardId : undefined,
+        escrowAmount: isFinancedObligation ? parseOptionalNumber(expEscrow) : undefined,
+        insuranceAmount: isFinancedObligation ? parseOptionalNumber(expInsurance) : undefined,
+        feesAmount: isFinancedObligation ? parseOptionalNumber(expFees) : undefined,
+        breakdownProvided: isFinancedObligation ? expBreakdownProvided : undefined,
+        isActive: target.item?.isActive ?? true,
+      });
+      onClose();
+      return;
+    }
+
+    if (target.type === 'debt') {
+      const name = debtName.trim();
+      const bal = Number(debtBalance);
+      if (!name) {
+        setError('Please enter a name for this debt.');
+        return;
+      }
+      if (Number.isNaN(bal) || bal < 0) {
+        setError('Please enter a valid balance ($0 or greater).');
+        return;
+      }
+
+      onSaveDebt({
+        id: target.item?.id ?? generateId('debt'),
+        name,
+        category: debtCategory,
+        balance: bal,
+        balanceDate: debtBalanceDate || todayIso,
+        balanceUpdatedAt: target.item?.balanceUpdatedAt || new Date().toISOString(),
+        apr: parseOptionalNumber(debtApr),
+        minimumPayment: parseOptionalNumber(debtMinPay),
+        dueDayOfMonth: debtDueDay
+          ? Math.min(31, Math.max(1, Math.round(Number(debtDueDay) || 1)))
+          : undefined,
+        linkedAssetId: debtLinkedAssetId || undefined,
         isActive: target.item?.isActive ?? true,
       });
       onClose();
@@ -745,14 +960,17 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
       type: assetType,
       balance: bal,
       balanceDate: assetBalanceDate || todayIso,
+      balanceUpdatedAt: target.item?.balanceUpdatedAt || new Date().toISOString(),
+      linkedDebtId: assetType === 'property' && assetLinkedDebtId ? assetLinkedDebtId : undefined,
       targetAmount: targetAmt && targetAmt > 0 ? targetAmt : undefined,
       targetDate: assetTargetDate || '',
-      autoContributionEnabled: assetAutoEnabled,
+      autoContributionEnabled: assetType === 'property' ? false : assetAutoEnabled,
       contributionMethod: assetMethod,
       percentageValue: pctVal,
       fixedAmount: fixedVal,
       fixedCadence: assetFixedCadence,
       transferDayOfMonth: Math.min(31, Math.max(1, Number(assetTransferDay) || 25)),
+      startDate: target.item?.startDate || todayIso,
       yieldConfig: yieldEnabled
         ? {
             enabled: true,
@@ -779,6 +997,10 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
       ? target.item
         ? 'Edit Bill or Expense'
         : 'Add Bill or Expense'
+      : target.type === 'debt'
+      ? target.item
+        ? 'Edit Debt Account'
+        : 'Add Debt Account'
       : target.item
       ? 'Edit Asset Account'
       : 'Add Asset Account';
@@ -1950,9 +2172,17 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                         type="button"
                         onClick={() => {
                           setExpName(preset);
-                          if (preset === 'Groceries' || preset === 'Gas') {
+                          if (preset === 'Housing') {
+                            setExpCategory('housing');
+                            setExpKind('fixed');
+                          } else if (preset === 'Car Payment') {
+                            setExpCategory('auto');
+                            setExpKind('fixed');
+                          } else if (preset === 'Groceries' || preset === 'Gas') {
+                            setExpCategory('general');
                             setExpKind('variable');
                           } else {
+                            setExpCategory('general');
                             setExpKind('fixed');
                           }
                         }}
@@ -1964,6 +2194,122 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                   </div>
                 )}
               </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Category
+                </label>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                  {(
+                    [
+                      ['general', 'General'],
+                      ['housing', 'Housing'],
+                      ['auto', 'Car Payment'],
+                      ['debt_payment', 'Debt Payment'],
+                    ] as [ExpenseCategory, string][]
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => {
+                        setExpCategory(val);
+                        if (val !== 'general') setExpKind('fixed');
+                      }}
+                      className={`min-h-[38px] px-2.5 py-1.5 text-xs font-medium rounded-xl border transition-colors ${
+                        expCategory === val
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {expCategory === 'housing' && (
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2">
+                  <div className="text-xs font-semibold text-slate-800">Housing Type</div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExpHousingMode('rent');
+                        setExpLoanLinkMode('none');
+                      }}
+                      className={`min-h-[38px] px-3 py-1.5 text-xs font-medium rounded-lg border ${
+                        expHousingMode === 'rent'
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-200'
+                      }`}
+                    >
+                      Rent (No Debt)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExpHousingMode('mortgage');
+                        if (expLoanLinkMode === 'none') {
+                          setExpLoanLinkMode(
+                            debts.some((d) => d.isActive && d.category === 'mortgage')
+                              ? 'existing'
+                              : 'new'
+                          );
+                        }
+                      }}
+                      className={`min-h-[38px] px-3 py-1.5 text-xs font-medium rounded-lg border ${
+                        expHousingMode === 'mortgage'
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-200'
+                      }`}
+                    >
+                      Mortgage (Loan)
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {expCategory === 'auto' && (
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2">
+                  <div className="text-xs font-semibold text-slate-800">Car Payment Type</div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExpAutoMode('lease');
+                        setExpLoanLinkMode('none');
+                      }}
+                      className={`min-h-[38px] px-3 py-1.5 text-xs font-medium rounded-lg border ${
+                        expAutoMode === 'lease'
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-200'
+                      }`}
+                    >
+                      Lease (No Debt)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExpAutoMode('loan');
+                        if (expLoanLinkMode === 'none') {
+                          setExpLoanLinkMode(
+                            debts.some((d) => d.isActive && d.category === 'auto')
+                              ? 'existing'
+                              : 'new'
+                          );
+                        }
+                      }}
+                      className={`min-h-[38px] px-3 py-1.5 text-xs font-medium rounded-lg border ${
+                        expAutoMode === 'loan'
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-200'
+                      }`}
+                    >
+                      Auto Loan
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
@@ -2150,6 +2496,254 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                   </div>
                 </div>
               )}
+
+              {/* Linked Debt & Payment Breakdown for Mortgage / Auto Loan / Debt Payment */}
+              {((expCategory === 'housing' && expHousingMode === 'mortgage') ||
+                (expCategory === 'auto' && expAutoMode === 'loan') ||
+                expCategory === 'debt_payment') && (
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-900">Linked Loan / Debt</div>
+                    <p className="text-[11px] text-slate-500">
+                      Only principal reduces loan balance. Scheduled payments stop at $0 payoff.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        ['none', 'No Debt Link'],
+                        ['existing', 'Existing Debt'],
+                        ['new', 'Create Debt'],
+                      ] as const
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        onClick={() => setExpLoanLinkMode(val)}
+                        className={`min-h-[36px] px-2 py-1.5 text-xs font-medium rounded-lg border ${
+                          expLoanLinkMode === val
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'bg-white text-slate-700 border-slate-200'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {expLoanLinkMode === 'existing' && (
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                        Select debt account
+                      </label>
+                      <select
+                        value={expLinkedDebtId}
+                        onChange={(e) => setExpLinkedDebtId(e.target.value)}
+                        className="w-full min-h-[40px] px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-xl"
+                      >
+                        <option value="">Choose a debt account...</option>
+                        {debts.map((d) => (
+                          <option key={d.id} value={d.id}>
+                            {d.name} ({formatCurrency(-d.balance)})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {expLoanLinkMode === 'new' && (
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                          Amount owed ($)
+                        </label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          value={newLoanBalance}
+                          onChange={(e) => setNewLoanBalance(e.target.value)}
+                          placeholder="e.g. 240000"
+                          className="w-full min-h-[40px] px-3 py-1.5 font-mono text-sm bg-white border border-slate-300 rounded-xl"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                          APR % (optional)
+                        </label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          value={newLoanApr}
+                          onChange={(e) => setNewLoanApr(e.target.value)}
+                          placeholder="Blank = Estimated"
+                          className="w-full min-h-[40px] px-3 py-1.5 font-mono text-sm bg-white border border-slate-300 rounded-xl"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {expLoanLinkMode !== 'none' && (
+                    <div className="pt-2 border-t border-slate-200 space-y-2.5">
+                      <div className="text-[11px] font-semibold text-slate-700">
+                        Non-principal portion per payment (optional)
+                      </div>
+                      <div className="grid grid-cols-3 gap-2">
+                        <div>
+                          <label className="block text-[11px] text-slate-600 mb-1">Escrow ($)</label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={expEscrow}
+                            onChange={(e) => setExpEscrow(e.target.value)}
+                            placeholder="0"
+                            className="w-full min-h-[38px] px-2.5 py-1.5 font-mono text-xs bg-white border border-slate-300 rounded-lg"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-slate-600 mb-1">
+                            Insurance ($)
+                          </label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={expInsurance}
+                            onChange={(e) => setExpInsurance(e.target.value)}
+                            placeholder="0"
+                            className="w-full min-h-[38px] px-2.5 py-1.5 font-mono text-xs bg-white border border-slate-300 rounded-lg"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-slate-600 mb-1">Fees ($)</label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={expFees}
+                            onChange={(e) => setExpFees(e.target.value)}
+                            placeholder="0"
+                            className="w-full min-h-[38px] px-2.5 py-1.5 font-mono text-xs bg-white border border-slate-300 rounded-lg"
+                          />
+                        </div>
+                      </div>
+                      <label className="inline-flex items-center gap-2 text-xs text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={expBreakdownProvided}
+                          onChange={(e) => setExpBreakdownProvided(e.target.checked)}
+                        />
+                        <span>Payment breakdown confirmed (otherwise balance stays Estimated)</span>
+                      </label>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Optional Property Value Asset for Housing or Auto */}
+              {(expCategory === 'housing' || expCategory === 'auto') && (
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-2.5">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-900">
+                      {expCategory === 'housing'
+                        ? 'Home Property Value (Optional Asset)'
+                        : 'Vehicle Value (Optional Asset)'}
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      Track current market value under Assets · Property linked to this schedule
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        ['none', 'Do Not Track'],
+                        ['existing', 'Existing Property'],
+                        ['new', 'Add Value'],
+                      ] as const
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        onClick={() => setExpPropertyMode(val)}
+                        className={`min-h-[36px] px-2 py-1.5 text-xs font-medium rounded-lg border ${
+                          expPropertyMode === val
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'bg-white text-slate-700 border-slate-200'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {expPropertyMode === 'existing' && (
+                    <select
+                      value={expLinkedPropertyId}
+                      onChange={(e) => setExpLinkedPropertyId(e.target.value)}
+                      className="w-full min-h-[40px] px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-xl"
+                    >
+                      <option value="">Select Property asset...</option>
+                      {assets
+                        .filter((a) => a.type === 'property')
+                        .map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.name} ({formatCurrency(a.balance)})
+                          </option>
+                        ))}
+                    </select>
+                  )}
+
+                  {expPropertyMode === 'new' && (
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <input
+                        type="text"
+                        value={newPropertyName}
+                        onChange={(e) => setNewPropertyName(e.target.value)}
+                        placeholder={expCategory === 'housing' ? 'Primary Home' : 'Vehicle'}
+                        className="w-full min-h-[40px] px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-xl"
+                      />
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        value={newPropertyValue}
+                        onChange={(e) => setNewPropertyValue(e.target.value)}
+                        placeholder="Current value ($)"
+                        className="w-full min-h-[40px] px-3 py-1.5 font-mono text-sm bg-white border border-slate-300 rounded-xl"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Credit Card Charge option for General / Rent / Lease Expenses */}
+              {!((expCategory === 'housing' && expHousingMode === 'mortgage') ||
+                (expCategory === 'auto' && expAutoMode === 'loan') ||
+                expCategory === 'debt_payment') &&
+                debts.some((d) => d.isActive && d.category === 'credit_card') && (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                      Payment method
+                    </label>
+                    <select
+                      value={expChargedCardId}
+                      onChange={(e) => setExpChargedCardId(e.target.value)}
+                      className="w-full min-h-[44px] px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl"
+                    >
+                      <option value="">Cash / Checking (reduces cash directly)</option>
+                      {debts
+                        .filter((d) => d.isActive && d.category === 'credit_card')
+                        .map((card) => (
+                          <option key={card.id} value={card.id}>
+                            Credit Card: {card.name} (counts as expense & raises card balance)
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                )}
             </>
           )}
 
@@ -2190,12 +2784,13 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                 <label className="block text-xs font-medium text-slate-700 mb-1.5">
                   Account category
                 </label>
-                <div className="grid grid-cols-4 gap-1.5">
+                <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5">
                   {(
                     [
                       ['savings', 'Savings'],
                       ['retirement', 'Retirement'],
                       ['investing', 'Investing'],
+                      ['property', 'Property'],
                       ['other', 'Other'],
                     ] as [AssetType, string][]
                   ).map(([val, label]) => (
@@ -2214,6 +2809,26 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                   ))}
                 </div>
               </div>
+
+              {assetType === 'property' && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Linked mortgage or auto loan (optional)
+                  </label>
+                  <select
+                    value={assetLinkedDebtId}
+                    onChange={(e) => setAssetLinkedDebtId(e.target.value)}
+                    className="w-full min-h-[44px] px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl"
+                  >
+                    <option value="">No linked loan</option>
+                    {debts.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.name} ({formatCurrency(-d.balance)})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
@@ -2271,6 +2886,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
               </div>
 
               {/* Automated Take-Home Contributions */}
+              {assetType !== 'property' && (
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <div>
@@ -2278,7 +2894,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                       Automated Take-Home Transfers
                     </div>
                     <p className="text-[11px] text-slate-500">
-                      Transfers from net paychecks (payroll 401k/HSA deductions go on Income)
+                      Auto-listed under Expenses · Savings & Investing (payroll 401k/HSA go on Income)
                     </p>
                   </div>
                   <div className="flex items-center p-0.5 bg-slate-200/80 rounded-lg shrink-0">
@@ -2402,6 +3018,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                   </div>
                 )}
               </div>
+              )}
 
               {/* Expected Annual Yield */}
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
@@ -2555,6 +3172,173 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                   </div>
                 )}
               </div>
+            </>
+          )}
+
+          {/* ======================== DEBT FORM ======================== */}
+          {target.type === 'debt' && (
+            <>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Debt name
+                </label>
+                <input
+                  type="text"
+                  value={debtName}
+                  onChange={(e) => setDebtName(e.target.value)}
+                  placeholder="e.g. Visa Sapphire, Auto Loan, Home Mortgage"
+                  className="w-full min-h-[44px] px-3.5 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
+                />
+                {!target.item && (
+                  <div className="flex flex-wrap gap-1.5 mt-2">
+                    {DEBT_PRESETS.map((preset) => (
+                      <button
+                        key={preset.name}
+                        type="button"
+                        onClick={() => {
+                          setDebtName(preset.name);
+                          setDebtCategory(preset.category);
+                        }}
+                        className="px-2.5 py-1 text-xs text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors"
+                      >
+                        {preset.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Debt category
+                </label>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                  {(
+                    [
+                      ['credit_card', 'Credit Card'],
+                      ['auto', 'Auto'],
+                      ['mortgage', 'Mortgage'],
+                      ['student', 'Student'],
+                      ['personal', 'Personal'],
+                      ['medical', 'Medical'],
+                      ['other', 'Other'],
+                    ] as [DebtCategory, string][]
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setDebtCategory(val)}
+                      className={`min-h-[38px] px-2.5 py-1.5 text-xs font-medium rounded-xl border transition-colors ${
+                        debtCategory === val
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Current balance owed ($)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={debtBalance}
+                    onChange={(e) => setDebtBalance(e.target.value)}
+                    placeholder="e.g. 4500"
+                    className="w-full min-h-[44px] px-3.5 py-2 font-mono text-base tabular-nums bg-white border border-slate-300 rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Balance as-of date
+                  </label>
+                  <input
+                    type="date"
+                    value={debtBalanceDate}
+                    onChange={(e) => setDebtBalanceDate(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 py-2 font-mono text-sm bg-white border border-slate-300 rounded-xl"
+                  />
+                </div>
+              </div>
+
+              <p className="text-[11px] text-slate-500">
+                Displayed as negative against Net Worth. Adding an existing debt is not counted as
+                income or a new expense.
+              </p>
+
+              <div className="grid grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                    APR % (optional)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={debtApr}
+                    onChange={(e) => setDebtApr(e.target.value)}
+                    placeholder="Optional"
+                    className="w-full min-h-[42px] px-3 py-1.5 font-mono text-sm bg-white border border-slate-300 rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                    Min payment ($)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={debtMinPay}
+                    onChange={(e) => setDebtMinPay(e.target.value)}
+                    placeholder="Optional"
+                    className="w-full min-h-[42px] px-3 py-1.5 font-mono text-sm bg-white border border-slate-300 rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                    Due day (1–31)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="31"
+                    value={debtDueDay}
+                    onChange={(e) => setDebtDueDay(e.target.value)}
+                    placeholder="Optional"
+                    className="w-full min-h-[42px] px-3 py-1.5 font-mono text-sm bg-white border border-slate-300 rounded-xl"
+                  />
+                </div>
+              </div>
+
+              {assets.some((a) => a.type === 'property') && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Linked Property asset (optional)
+                  </label>
+                  <select
+                    value={debtLinkedAssetId}
+                    onChange={(e) => setDebtLinkedAssetId(e.target.value)}
+                    className="w-full min-h-[44px] px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl"
+                  >
+                    <option value="">No linked property</option>
+                    {assets
+                      .filter((a) => a.type === 'property')
+                      .map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.name} ({formatCurrency(a.balance)})
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              )}
             </>
           )}
 

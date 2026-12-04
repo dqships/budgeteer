@@ -104,6 +104,7 @@ export interface IncomeSource {
   dayOfWeek?: number; // 0 (Sun) - 6 (Sat)
   dayOfMonth?: number; // 1 - 31
   anchorDate?: string; // YYYY-MM-DD
+  startDate?: string; // YYYY-MM-DD earliest auto-record date in History
   customMode?: CustomScheduleMode;
   customIntervalDays?: number;
   customMonthDays?: number[]; // e.g. [1, 15]
@@ -127,22 +128,46 @@ export type ExpenseFrequency =
 
 export type ExpenseKind = 'fixed' | 'variable';
 
+export type ExpenseCategory =
+  | 'general'
+  | 'housing'
+  | 'auto'
+  | 'credit_card_purchase'
+  | 'debt_payment';
+
+export type HousingMode = 'rent' | 'mortgage';
+export type AutoPaymentMode = 'loan' | 'lease';
+
 export interface ExpenseItem {
   id: string;
   name: string;
   kind: ExpenseKind;
+  category?: ExpenseCategory;
+  housingMode?: HousingMode;
+  autoMode?: AutoPaymentMode;
   amount: number;
   frequency: ExpenseFrequency;
   dayOfWeek?: number;
   dayOfMonth?: number;
   monthOfYear?: number; // 1 - 12 for annually
   anchorDate?: string; // YYYY-MM-DD
+  startDate?: string; // YYYY-MM-DD earliest auto-record date in History
   customIntervalDays?: number;
+  // Optional debt / property / credit card links (by ID)
+  linkedDebtId?: string;
+  linkedPropertyAssetId?: string;
+  chargedToDebtId?: string; // Credit card expense: raises linked credit card debt instead of lowering Cash
+  // Payment breakdown for loans/mortgages (payments lower principal, not interest/escrow/insurance/fees)
+  escrowAmount?: number;
+  insuranceAmount?: number;
+  feesAmount?: number;
+  principalOverride?: number;
+  breakdownProvided?: boolean;
   isActive: boolean;
   notes?: string;
 }
 
-export type AssetType = 'savings' | 'retirement' | 'investing' | 'other';
+export type AssetType = 'savings' | 'retirement' | 'investing' | 'property' | 'other';
 
 export type YieldRateType = 'apy' | 'apr';
 export type YieldCompounding = 'daily' | 'monthly' | 'quarterly' | 'annually';
@@ -173,8 +198,10 @@ export interface AssetAccount {
   id: string;
   name: string;
   type: AssetType;
-  balance: number;
+  balance: number; // anchor balance at balanceDate
   balanceDate: string; // YYYY-MM-DD
+  balanceUpdatedAt?: string; // ISO timestamp for same-day sequencing
+  linkedDebtId?: string; // optional mortgage / auto loan link for 'property' assets
   targetAmount?: number;
   targetDate?: string;
   // Take-home contributions (transfers from net pay, NOT payroll deductions)
@@ -184,23 +211,99 @@ export interface AssetAccount {
   fixedAmount: number;
   fixedCadence: SavingsFixedCadence;
   transferDayOfMonth: number; // 1 - 31
+  startDate?: string; // YYYY-MM-DD
   yieldConfig?: AssetYieldConfig;
   transactions: AssetTransaction[];
   isActive: boolean;
 }
 
-export type BalancePeriod = 'weekly' | 'biweekly' | 'monthly' | 'quarterly' | 'annually';
+export interface CashAccountConfig {
+  id: string;
+  name: string;
+  balance: number; // anchor starting/corrected balance at balanceDate
+  balanceDate: string; // YYYY-MM-DD
+  balanceUpdatedAt?: string; // ISO timestamp for same-day sequencing
+}
 
+export type DebtCategory =
+  | 'personal'
+  | 'auto'
+  | 'mortgage'
+  | 'student'
+  | 'credit_card'
+  | 'medical'
+  | 'other';
+
+export interface DebtAccount {
+  id: string;
+  name: string;
+  category: DebtCategory;
+  balance: number; // stored >= 0; rendered as negative (-$X)
+  balanceDate: string; // YYYY-MM-DD
+  balanceUpdatedAt?: string;
+  apr?: number; // optional annual percentage rate (%)
+  minimumPayment?: number;
+  dueDayOfMonth?: number; // 1 - 31
+  linkedAssetId?: string; // optional Property asset ID (car / home)
+  isActive: boolean;
+  notes?: string;
+}
+
+export type HistoryEntryType =
+  | 'paycheck'
+  | 'income' // bonuses, paid yield, other income
+  | 'expense'
+  | 'contribution'
+  | 'debt_payment'
+  | 'new_debt'
+  | 'balance_correction';
+
+export type HistoryEntryStatus = 'scheduled' | 'confirmed' | 'edited' | 'skipped';
+
+export interface HistoryEntry {
+  id: string;
+  occurrenceKey?: string;
+  date: string; // YYYY-MM-DD
+  type: HistoryEntryType;
+  status: HistoryEntryStatus;
+  title: string;
+  subtitle?: string;
+  amount: number; // unsigned dollar magnitude for display
+  cashDelta: number; // signed Cash/Checking movement (+ inflow, - outflow, 0 for payroll ded or CC purchase)
+  assetDelta?: number; // optional explicit signed Asset balance change (+ deposit/match, - withdrawal)
+  sourceType?: 'income' | 'bonus' | 'yield' | 'expense' | 'asset' | 'debt' | 'cash' | 'manual';
+  sourceId?: string;
+  linkedAssetId?: string;
+  linkedDebtId?: string;
+  employerMatchAmount?: number; // credited to linkedAssetId only
+  isFromPaycheck?: boolean;
+  isEstimated?: boolean; // estimated yield OR missing-APR/breakdown debt balance
+  isCreditCardPurchase?: boolean; // raises linkedDebtId without reducing Cash/Checking
+  principalAmount?: number;
+  interestAmount?: number;
+  escrowAmount?: number;
+  feesAmount?: number;
+  previousBalance?: number;
+  newBalance?: number;
+  createdAt: string; // ISO timestamp
+}
+
+export type BalancePeriod = 'weekly' | 'biweekly' | 'monthly' | 'quarterly' | 'annually';
+export type OverviewViewMode = 'net_worth' | 'cash_flow';
 export type CashFlowHorizon = 'this_month' | 'next_30' | 'next_60' | 'next_90';
 
 export interface FinanceState {
   schemaVersion: number;
-  startingBalance: number;
+  startingBalance: number; // retained in sync with cashAccount.balance for compatibility
+  cashAccount: CashAccountConfig;
+  overviewView: OverviewViewMode;
   selectedPeriod: BalancePeriod;
   cashFlowHorizon: CashFlowHorizon;
   incomes: IncomeSource[];
   expenses: ExpenseItem[];
   assets: AssetAccount[];
+  debts: DebtAccount[];
+  historyEntries: HistoryEntry[];
   dismissedDuplicateYieldIncomeIds?: string[];
   updatedAt: string;
 }
@@ -244,6 +347,51 @@ export interface DerivedYieldEntry {
   payoutDayOfMonth: number;
 }
 
+export interface DerivedSavingsExpenseItem {
+  id: string;
+  assetId: string;
+  assetName: string;
+  assetType: AssetType;
+  sourceKind: 'take_home_transfer' | 'payroll_deduction';
+  isFromPaycheck: boolean;
+  sourceIncomeName?: string;
+  scheduleDescription: string;
+  periodAmount: number;
+  employerMatchPeriodAmount: number;
+  isActive: boolean;
+}
+
+export interface LiveAssetSnapshot {
+  assetId: string;
+  liveBalance: number;
+  anchorBalance: number;
+  balanceDate: string;
+}
+
+export interface LiveDebtSnapshot {
+  debtId: string;
+  liveBalance: number; // >= 0 (rendered negative in UI)
+  anchorBalance: number;
+  balanceDate: string;
+  isPaidOff: boolean;
+  isEstimate: boolean;
+}
+
+export interface NetWorthSummary {
+  asOfDate: string;
+  cashBalance: number;
+  savingsInvestingOtherTotal: number;
+  accessibleAssetsTotal: number; // Cash/Checking + Savings + Investing + Other
+  propertyAssetsTotal: number; // Property
+  retirementAssetsTotal: number; // Retirement (shown separately)
+  totalAssets: number; // Accessible + Property + Retirement
+  totalDebts: number; // >= 0 (displayed as negative)
+  netWorth: number; // totalAssets - totalDebts
+  hasEstimatedDebts: boolean;
+  assetSnapshots: Record<string, LiveAssetSnapshot>;
+  debtSnapshots: Record<string, LiveDebtSnapshot>;
+}
+
 export interface PeriodSummary {
   period: BalancePeriod;
   totalGrossIncome: number;
@@ -252,42 +400,20 @@ export interface PeriodSummary {
   totalNetPayIncome: number; // net paychecks + recurring net bonuses
   totalPaidOutYield: number;
   totalIncome: number; // totalNetPayIncome + totalPaidOutYield
-  totalExpenses: number;
+  totalExpenses: number; // fixed + variable + take-home Savings & Investing transfers
   fixedExpenses: number;
   variableExpenses: number;
-  totalTakeHomeAssetTransfers: number;
-  totalPayrollAssetContributions: number;
-  totalEmployerMatches: number;
+  totalTakeHomeAssetTransfers: number; // included inside totalExpenses under "Savings & Investing"
+  totalPayrollAssetContributions: number; // shown in Savings & Investing marked "From paycheck", NOT subtracted again
+  totalEmployerMatches: number; // adds to Asset only
   totalReinvestedYield: number;
-  overallBalance: number; // totalIncome - totalExpenses - totalTakeHomeAssetTransfers
-  accessibleAssetsTotal: number; // Savings + Investing + Other
-  retirementAssetsTotal: number; // Retirement
+  overallBalance: number; // totalIncome - totalExpenses
+  accessibleAssetsTotal: number; // live Cash + Savings + Investing + Other
+  propertyAssetsTotal: number;
+  retirementAssetsTotal: number; // live Retirement
   totalAssetsAll: number;
+  totalDebtsAll: number;
+  netWorth: number;
   derivedYields: DerivedYieldEntry[];
-}
-
-export type CashFlowEventType = 'income' | 'bonus' | 'yield' | 'expense' | 'transfer';
-
-export interface CashFlowEvent {
-  id: string;
-  date: string; // YYYY-MM-DD
-  description: string;
-  subtitle: string;
-  type: CashFlowEventType;
-  amount: number; // positive for cash inflows, negative for expenses and take-home transfers
-  runningBalance: number;
-  sourceId: string;
-  linkedAssetId?: string;
-  isNegativeBalance: boolean;
-}
-
-export interface CashFlowResult {
-  startDate: string;
-  endDate: string;
-  startingBalance: number;
-  endingBalance: number;
-  lowestBalance: number;
-  lowestBalanceDate: string | null;
-  shortageEventCount: number;
-  events: CashFlowEvent[];
+  savingsInvestingExpenseItems: DerivedSavingsExpenseItem[];
 }

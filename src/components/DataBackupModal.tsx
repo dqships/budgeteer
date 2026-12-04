@@ -85,8 +85,8 @@ export const DataBackupModal: React.FC<DataBackupModalProps> = ({
 
         <div className="p-6 space-y-4">
           <p className="text-sm text-slate-600 leading-relaxed">
-            Your income sources, expenses, asset accounts, and starting balance are saved
-            automatically in your browser&apos;s persistent storage.
+            Your income sources, expenses, asset accounts, debts, Cash/Checking balance, and
+            history are saved automatically in your browser&apos;s persistent storage.
           </p>
 
           {statusMessage && (

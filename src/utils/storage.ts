@@ -1,7 +1,10 @@
 import { createSampleFinanceState } from '../data/sampleData';
 import {
   AssetAccount,
+  CashAccountConfig,
+  DebtAccount,
   FinanceState,
+  HistoryEntry,
   IncomeSource,
   PaycheckTaxConfig,
 } from '../types/finance';
@@ -46,13 +49,33 @@ interface LegacySavingsGoal {
 export function migrateFinanceState(raw: unknown): FinanceState | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Partial<FinanceState> & { savingsGoals?: LegacySavingsGoal[] };
-  if (
-    typeof obj.startingBalance !== 'number' ||
-    !Array.isArray(obj.incomes) ||
-    !Array.isArray(obj.expenses)
-  ) {
+  if (!Array.isArray(obj.incomes) || !Array.isArray(obj.expenses)) {
     return null;
   }
+
+  const today = todayIso();
+  const rawStartingBalance =
+    typeof obj.cashAccount?.balance === 'number'
+      ? obj.cashAccount.balance
+      : typeof obj.startingBalance === 'number'
+      ? obj.startingBalance
+      : 0;
+
+  const cashAccount: CashAccountConfig = obj.cashAccount
+    ? {
+        id: obj.cashAccount.id || 'cash-checking',
+        name: obj.cashAccount.name || 'Cash / Checking',
+        balance: rawStartingBalance,
+        balanceDate: obj.cashAccount.balanceDate || today,
+        balanceUpdatedAt: obj.cashAccount.balanceUpdatedAt,
+      }
+    : {
+        id: 'cash-checking',
+        name: 'Cash / Checking',
+        balance: rawStartingBalance,
+        balanceDate: today,
+        balanceUpdatedAt: new Date().toISOString(),
+      };
 
   // Migrate incomes cleanly (preserving any legacy manual taxPerPaycheck as an override if set!)
   const incomes: IncomeSource[] = obj.incomes.map((inc) => {
@@ -81,11 +104,19 @@ export function migrateFinanceState(raw: unknown): FinanceState | null {
 
     return {
       ...inc,
+      startDate: inc.startDate || cashAccount.balanceDate,
       taxConfig,
       deductions: Array.isArray(inc.deductions) ? inc.deductions : [],
       bonuses: Array.isArray(inc.bonuses) ? inc.bonuses : [],
     };
   });
+
+  // Migrate legacy expenses while preserving IDs and adding safe defaults
+  const expenses = obj.expenses.map((exp) => ({
+    ...exp,
+    category: exp.category ?? 'general',
+    startDate: exp.startDate || cashAccount.balanceDate,
+  }));
 
   // Migrate legacy savingsGoals -> assets (keeping existing user data intact)
   let assets: AssetAccount[] = [];
@@ -94,7 +125,8 @@ export function migrateFinanceState(raw: unknown): FinanceState | null {
       ...a,
       type: a.type ?? 'savings',
       balance: typeof a.balance === 'number' ? a.balance : 0,
-      balanceDate: a.balanceDate || todayIso(),
+      balanceDate: a.balanceDate || today,
+      startDate: a.startDate || cashAccount.balanceDate,
       autoContributionEnabled: Boolean(a.autoContributionEnabled),
       contributionMethod: a.contributionMethod ?? 'percentage',
       percentageValue: a.percentageValue ?? 0,
@@ -122,7 +154,8 @@ export function migrateFinanceState(raw: unknown): FinanceState | null {
         name: goal.name,
         type: 'savings',
         balance: typeof goal.currentSaved === 'number' ? goal.currentSaved : 0,
-        balanceDate: todayIso(),
+        balanceDate: today,
+        startDate: cashAccount.balanceDate,
         targetAmount: goal.targetAmount,
         targetDate: goal.targetDate || '',
         autoContributionEnabled: wasAuto,
@@ -137,14 +170,32 @@ export function migrateFinanceState(raw: unknown): FinanceState | null {
     });
   }
 
+  const debts: DebtAccount[] = Array.isArray(obj.debts)
+    ? obj.debts.map((d) => ({
+        ...d,
+        category: d.category ?? 'personal',
+        balance: typeof d.balance === 'number' ? Math.max(0, d.balance) : 0,
+        balanceDate: d.balanceDate || today,
+        isActive: d.isActive ?? true,
+      }))
+    : [];
+
+  const historyEntries: HistoryEntry[] = Array.isArray(obj.historyEntries)
+    ? obj.historyEntries
+    : [];
+
   return {
-    schemaVersion: 2,
-    startingBalance: obj.startingBalance,
+    schemaVersion: 3,
+    startingBalance: cashAccount.balance,
+    cashAccount,
+    overviewView: obj.overviewView === 'cash_flow' ? 'cash_flow' : 'net_worth',
     selectedPeriod: obj.selectedPeriod ?? 'monthly',
     cashFlowHorizon: obj.cashFlowHorizon ?? 'this_month',
     incomes,
-    expenses: obj.expenses,
+    expenses,
     assets,
+    debts,
+    historyEntries,
     dismissedDuplicateYieldIncomeIds: Array.isArray(obj.dismissedDuplicateYieldIncomeIds)
       ? obj.dismissedDuplicateYieldIncomeIds
       : [],
@@ -208,7 +259,8 @@ export async function loadFromIndexedDB(): Promise<FinanceState | null> {
 export async function persistFinanceState(state: FinanceState): Promise<void> {
   const payload: FinanceState = {
     ...state,
-    schemaVersion: 2,
+    startingBalance: state.cashAccount?.balance ?? state.startingBalance,
+    schemaVersion: 3,
     updatedAt: new Date().toISOString(),
   };
 
